@@ -24,11 +24,20 @@ export interface Credential {
   name: string;
   username?: string;
   password?: string;
+  /** Authenticator-app key (base32 or otpauth:// link). Secret: never listed. */
+  totp?: string;
   url?: string;
   notes?: string;
   tags: string[];
   createdAt: string;
   updatedAt: string;
+}
+
+/** An entry without its secrets. */
+export type ListedCredential = Omit<Credential, "password" | "totp"> & { hasTotp: boolean };
+
+function toListed({ password: _password, totp, ...rest }: Credential): ListedCredential {
+  return { ...rest, hasTotp: !!totp };
 }
 
 export type KeySource = "password" | "os";
@@ -190,7 +199,7 @@ export class Vault {
     this.read();
   }
 
-  list(filter?: { query?: string; tag?: string }): Omit<Credential, "password">[] {
+  list(filter?: { query?: string; tag?: string }): ListedCredential[] {
     const q = filter?.query?.toLowerCase();
     const tag = filter?.tag?.toLowerCase();
     return this.read()
@@ -204,14 +213,14 @@ export class Vault {
           e.tags.some((t) => t.toLowerCase().includes(q))
         );
       })
-      .map(({ password: _password, ...rest }) => rest);
+      .map(toListed);
   }
 
   /** Entries whose stored URL belongs to the given page URL (browser autofill). No passwords. */
-  matchUrl(pageUrl: string): Omit<Credential, "password">[] {
+  matchUrl(pageUrl: string): ListedCredential[] {
     return this.read()
       .entries.filter((e) => domainMatches(e.url, pageUrl))
-      .map(({ password: _password, ...rest }) => rest);
+      .map(toListed);
   }
 
   /** Resolve a single entry by id, or by exact/unique case-insensitive name. */
@@ -269,7 +278,7 @@ export class Vault {
 
   update(
     nameOrId: string,
-    patch: Partial<Pick<Credential, "name" | "username" | "password" | "url" | "notes" | "tags">>,
+    patch: Partial<Pick<Credential, "name" | "username" | "password" | "totp" | "url" | "notes" | "tags">>,
   ): Credential {
     const data = this.read();
     const target = this.resolveIn(data.entries, nameOrId);

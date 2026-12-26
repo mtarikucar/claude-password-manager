@@ -15,7 +15,7 @@ export const HOST_NAME = "com.mtarikucar.ccpm";
 export const EXTENSION_ID = "gjipjebiknnlhbifioipciiccdicmjmb";
 
 // The native host + its full (dependency-free) import closure.
-const HOST_FILES = ["native-host.js", "vault.js", "master.js", "oskey.js", "native-messaging.js", "domain.js", "bridge.js"];
+const HOST_FILES = ["native-host.js", "vault.js", "master.js", "oskey.js", "native-messaging.js", "domain.js", "bridge.js", "totp.js"];
 const EXT_FILES = ["manifest.json", "background.js", "content.js", "popup.html", "popup.js"];
 
 export interface InstallResult {

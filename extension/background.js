@@ -12,7 +12,7 @@
 const HOST = "com.mtarikucar.ccpm";
 // Version of THIS worker's code. Must equal manifest.json "version" (checked by the tests):
 // the popup compares it with the manifest on disk to spot a stale worker.
-const WORKER_VERSION = "1.1.2";
+const WORKER_VERSION = "1.2.0";
 const MENU_TAG = "kisayol"; // entries with this tag appear under "Kasadan doldur"
 const SHORTCUT_ENTRY = "temel"; // entry filled by the keyboard shortcut (Alt+Shift+P)
 
@@ -143,7 +143,7 @@ function hostOf(tab) {
  * (the page's top document then only sees the <iframe> as focused); otherwise the first
  * frame with a password field, preferring the top frame.
  */
-async function pickFrame(tabId) {
+async function pickFrame(tabId, field) {
   let results;
   try {
     results = await chrome.scripting.executeScript({
@@ -155,7 +155,7 @@ async function pickFrame(tabId) {
         const editable =
           !!el && !el.disabled && !el.readOnly &&
           (el.tagName === "TEXTAREA" || (el.tagName === "INPUT" && !skip.includes(el.type)));
-        return { focused: editable && document.hasFocus(), editable, password: !!document.querySelector('input[type="password"]') };
+        return { focused: editable && document.hasFocus(), editable, password: !!document.querySelector('input[type="password"]'), otp: !!document.querySelector('input[autocomplete~="one-time-code"]') };
       },
     });
   } catch {
@@ -166,6 +166,7 @@ async function pickFrame(tabId) {
     r((x) => x.focused) ||
     results.find((x) => x.result && x.result.editable && x.frameId !== 0) ||
     r((x) => x.editable) ||
+    (field === "otp" && r((x) => x.otp)) ||
     results.find((x) => x.frameId === 0 && x.result && x.result.password) ||
     r((x) => x.password);
   return pick ? pick.frameId : 0;
@@ -174,7 +175,7 @@ async function pickFrame(tabId) {
 /** Ask the content script in a tab/frame to put `value` into the focused field. */
 async function fillInTab(tab, frameId, field, value) {
   const msg = { __fillValue: true, field, value };
-  const opts = { frameId: frameId === undefined ? await pickFrame(tab.id) : frameId };
+  const opts = { frameId: frameId === undefined ? await pickFrame(tab.id, field) : frameId };
   try {
     return (await chrome.tabs.sendMessage(tab.id, msg, opts)) || { ok: false, error: "no-answer" };
   } catch {

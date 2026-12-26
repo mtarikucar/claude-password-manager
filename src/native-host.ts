@@ -25,6 +25,7 @@ import { Vault, defaultVaultPath } from "./vault.js";
 import { resolveMaster } from "./master.js";
 import { encodeMessage, MessageReader } from "./native-messaging.js";
 import { hostFromUrl } from "./domain.js";
+import { totpCode, totpRemainingMs } from "./totp.js";
 import { startBridgeServer, type FillRequest, type FillResult } from "./bridge.js";
 
 const VAULT_PATH = defaultVaultPath();
@@ -110,6 +111,7 @@ export async function handleMessage(msg: Record<string, unknown>, vault: Vault |
 }
 
 const BRIDGE_TIMEOUT_MS = 8000;
+const OTP_MIN_LEFT_MS = 4000;
 
 /** Fill requests from the MCP server waiting for the extension's answer, by bridge id. */
 const bridgePending = new Map<number, (r: FillResult) => void>();
@@ -124,9 +126,18 @@ async function bridgeFill(req: FillRequest): Promise<FillResult> {
   } catch (err) {
     return { ok: false, error: (err as Error).message };
   }
-  const field = req.field === "username" ? "username" : "password";
-  const value = field === "username" ? entry.username : entry.password;
-  if (!value) return { ok: false, entry: entry.name, error: `"${entry.name}" has no ${field}` };
+  const otp = req.op === "fill_otp_on_page";
+  const field = otp ? "otp" : req.field === "username" ? "username" : "password";
+  let value: string | undefined;
+  if (otp && entry.totp) {
+    // A code about to expire would be rejected by the time it is submitted: use the next one.
+    const left = totpRemainingMs(entry.totp);
+    if (left < OTP_MIN_LEFT_MS) await new Promise((r) => setTimeout(r, left + 100));
+    value = totpCode(entry.totp);
+  } else if (!otp) {
+    value = field === "username" ? entry.username : entry.password;
+  }
+  if (!value) return { ok: false, entry: entry.name, error: otp ? "no-totp" : `"${entry.name}" has no ${field}` };
   const bid = ++bridgeSeq;
   return new Promise<FillResult>((resolve) => {
     const timer = setTimeout(() => {
@@ -139,7 +150,7 @@ async function bridgeFill(req: FillRequest): Promise<FillResult> {
     });
     // A separate type for page-bound fills: a stale worker that does not know it stays
     // silent (timeout) instead of filling the wrong tab.
-    if (req.op === "fill_on_page") send({ type: "bridge_fill_page", bid, field, value, page: req.page });
+    if (req.op !== "fill") send({ type: "bridge_fill_page", bid, field, value, page: req.page });
     else send({ type: "bridge_fill", bid, field, value });
   });
 }

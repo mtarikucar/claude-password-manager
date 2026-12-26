@@ -84,7 +84,7 @@ async function openVault(): Promise<{ vault: Vault } | { error: string }> {
 
 const server = new McpServer({
   name: "claude-password-manager",
-  version: "1.0.8",
+  version: "1.2.0",
 });
 
 server.registerTool(
@@ -139,7 +139,7 @@ server.registerTool(
         (e) =>
           `• ${e.name}  [id:${e.id}]\n    user: ${e.username ?? "—"}\n    url:  ${
             e.url ?? "—"
-          }\n    tags: ${e.tags.length ? e.tags.join(", ") : "—"}`,
+          }\n    tags: ${e.tags.length ? e.tags.join(", ") : "—"}${e.hasTotp ? "\n    2FA:  authenticator key stored" : ""}`,
       )
       .join("\n");
     return ok(`${items.length} credential(s):\n${rendered}`);
@@ -163,7 +163,9 @@ server.registerTool(
       "used by name, e.g. a reusable password saved as 'temel'. Focus the target field " +
       "first; it does NOT press Enter or submit. For a browser field, pass `page` (the " +
       "site's hostname): without it the active tab of the last focused window is filled, " +
-      "which may not be the tab you are driving. Every call is audit-logged.",
+      "which may not be the tab you are driving. field 'otp' fills the current code of the " +
+      "entry's stored authenticator key (needs `page`); codes sent by SMS or e-mail are not " +
+      "in the vault and are the user's to enter. Every call is audit-logged.",
     inputSchema: {
       name_or_id: z.string().describe("Exact credential name (case-insensitive) or its id"),
       page: z
@@ -174,9 +176,9 @@ server.registerTool(
             "Only a tab on that host (or a subdomain) is filled, in any window; browser only",
         ),
       field: z
-        .enum(["password", "username"])
+        .enum(["password", "username", "otp"])
         .optional()
-        .describe("Which field to fill; defaults to password"),
+        .describe("Which field to fill; defaults to password. 'otp' = authenticator-app code"),
       target: z
         .enum(["auto", "browser", "keyboard"])
         .optional()
@@ -197,7 +199,13 @@ server.registerTool(
     try {
       const entry = opened.vault.get(name_or_id);
       const which = field ?? "password";
-      const value = which === "username" ? entry.username : entry.password;
+      if (which === "otp" && !page) return fail("Filling a one-time code needs `page`, the site's hostname.");
+      if (which === "otp" && !entry.totp) {
+        return fail(
+          `"${entry.name}" has no authenticator key. The user can store one with: pm-cli otp "${entry.name}"`,
+        );
+      }
+      const value = which === "username" ? entry.username : which === "otp" ? entry.totp : entry.password;
       if (!value) return fail(`Credential "${entry.name}" has no ${which} to fill.`);
       if (page && target === "keyboard") return fail("`page` only works with the browser target.");
       const pageHost = page ? hostFromUrl(page) : undefined;
@@ -207,11 +215,13 @@ server.registerTool(
       if (mode !== "keyboard") {
         // The native host reads the value itself; only the entry id crosses this socket.
         const res = await requestBrowserFill({
-          ...(pageHost ? { op: "fill_on_page" as const, page: pageHost } : { op: "fill" as const }),
+          ...(pageHost
+            ? { op: which === "otp" ? ("fill_otp_on_page" as const) : ("fill_on_page" as const), page: pageHost }
+            : { op: "fill" as const }),
           name_or_id: entry.id,
           field: which,
           reason,
-        });
+        }, 15000);
         if (res) {
           AUDIT.record(
             "fill",

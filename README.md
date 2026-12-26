@@ -224,6 +224,21 @@ limit. Ask *"click the password field, then fill `temel`"* and the agent calls
 - **Alt+Shift+P** fills the password of the entry named **`temel`** into the focused field
   (change the key at `chrome://extensions/shortcuts`).
 
+### Two-factor codes
+
+For sites that offer an *authenticator app*, the vault can produce the code. When the site
+shows its QR code, choose "enter the key manually", then store that key on the entry:
+
+```bash
+pm-cli otp GitHub      # asks for the key; --remove deletes it
+```
+
+After that `fill_credential` with `field: "otp"` and `page` fills the current code, including
+into one-digit-per-box fields. The key and the code are never returned to the agent. Keeping
+the key next to the password means the vault holds both factors, so protect it accordingly.
+
+Codes sent by SMS or e-mail never reach the vault: enter those yourself.
+
 ## Environment variables
 
 | Variable | Purpose |
