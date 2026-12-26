@@ -29,6 +29,7 @@ import {
 import { AuditLog } from "./audit.js";
 import { injectKeystrokes, shouldExposeReveal } from "./injector.js";
 import { requestBrowserFill } from "./bridge.js";
+import { hostFromUrl } from "./domain.js";
 import { resolveMaster } from "./master.js";
 
 const VAULT_PATH = defaultVaultPath();
@@ -160,9 +161,18 @@ server.registerTool(
       "extension sets the focused field of the active tab directly, which also works on " +
       "Wayland; otherwise the value is TYPED into the OS-focused window. Any entry can be " +
       "used by name, e.g. a reusable password saved as 'temel'. Focus the target field " +
-      "first; it does NOT press Enter or submit. Every call is audit-logged.",
+      "first; it does NOT press Enter or submit. For a browser field, pass `page` (the " +
+      "site's hostname): without it the active tab of the last focused window is filled, " +
+      "which may not be the tab you are driving. Every call is audit-logged.",
     inputSchema: {
       name_or_id: z.string().describe("Exact credential name (case-insensitive) or its id"),
+      page: z
+        .string()
+        .optional()
+        .describe(
+          "Hostname or URL shown in the address bar of the tab to fill, e.g. 'account.apple.com'. " +
+            "Only a tab on that host (or a subdomain) is filled, in any window; browser only",
+        ),
       field: z
         .enum(["password", "username"])
         .optional()
@@ -181,7 +191,7 @@ server.registerTool(
         .describe("Why the credential is being filled — recorded in the audit log"),
     },
   },
-  async ({ name_or_id, field, target, reason }) => {
+  async ({ name_or_id, page, field, target, reason }) => {
     const opened = await openVault();
     if ("error" in opened) return fail(opened.error);
     try {
@@ -189,11 +199,19 @@ server.registerTool(
       const which = field ?? "password";
       const value = which === "username" ? entry.username : entry.password;
       if (!value) return fail(`Credential "${entry.name}" has no ${which} to fill.`);
-      const mode = target ?? "auto";
+      if (page && target === "keyboard") return fail("`page` only works with the browser target.");
+      const pageHost = page ? hostFromUrl(page) : undefined;
+      if (page && !pageHost) return fail(`"${page}" is not a hostname or URL.`);
+      const mode = pageHost ? "browser" : (target ?? "auto");
 
       if (mode !== "keyboard") {
         // The native host reads the value itself; only the entry id crosses this socket.
-        const res = await requestBrowserFill({ op: "fill", name_or_id: entry.id, field: which, reason });
+        const res = await requestBrowserFill({
+          ...(pageHost ? { op: "fill_on_page" as const, page: pageHost } : { op: "fill" as const }),
+          name_or_id: entry.id,
+          field: which,
+          reason,
+        });
         if (res) {
           AUDIT.record(
             "fill",
@@ -211,7 +229,9 @@ server.registerTool(
               ? " Click into the field in the browser first."
               : res.error === "no-page"
                 ? " The active tab is not a web page."
-                : "";
+                : res.error === "no-matching-tab"
+                  ? ` No open tab is on ${pageHost}.`
+                  : "";
           return fail(`Browser fill failed: ${res.error}.${hint} (Use target "keyboard" for a non-browser window.)`);
         }
         if (mode === "browser") {

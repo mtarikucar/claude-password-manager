@@ -12,7 +12,7 @@
 const HOST = "com.mtarikucar.ccpm";
 // Version of THIS worker's code. Must equal manifest.json "version" (checked by the tests):
 // the popup compares it with the manifest on disk to spot a stale worker.
-const WORKER_VERSION = "1.1.1";
+const WORKER_VERSION = "1.1.2";
 const MENU_TAG = "kisayol"; // entries with this tag appear under "Kasadan doldur"
 const SHORTCUT_ENTRY = "temel"; // entry filled by the keyboard shortcut (Alt+Shift+P)
 
@@ -29,7 +29,7 @@ function getPort() {
     return null;
   }
   port.onMessage.addListener((resp) => {
-    if (resp && resp.type === "bridge_fill") {
+    if (resp && (resp.type === "bridge_fill" || resp.type === "bridge_fill_page")) {
       onBridgeFill(resp);
       return;
     }
@@ -112,6 +112,23 @@ async function activeWebTab() {
   return tab;
 }
 
+/**
+ * The tab to fill for a request bound to a site. An automated tab is usually not in the
+ * focused window, so every window is searched; the hostname must match exactly or be a
+ * subdomain. Tabs visible in their window win, then the most recently used one.
+ */
+async function tabOnPage(page) {
+  const want = String(page || "").toLowerCase().replace(/^www\./, "");
+  if (!want) return null;
+  const tabs = (await chrome.tabs.query({})).filter((t) => {
+    if (!t.id || !/^https?:/.test(t.url || "")) return false;
+    const host = hostOf(t).replace(/^www\./, "");
+    return host === want || host.endsWith("." + want);
+  });
+  tabs.sort((a, b) => Number(b.active) - Number(a.active) || (b.lastAccessed || 0) - (a.lastAccessed || 0));
+  return tabs[0] || null;
+}
+
 function hostOf(tab) {
   try {
     return new URL(tab.url).hostname;
@@ -173,8 +190,11 @@ async function fillInTab(tab, frameId, field, value) {
 
 // A fill request from Claude, relayed by the native host. The host already read the value.
 async function onBridgeFill(m) {
-  const tab = await activeWebTab();
-  const r = tab ? await fillInTab(tab, undefined, m.field, m.value) : { ok: false, error: "no-page" };
+  const bound = m.type === "bridge_fill_page";
+  const tab = bound ? await tabOnPage(m.page) : await activeWebTab();
+  const r = tab
+    ? await fillInTab(tab, undefined, m.field, m.value)
+    : { ok: false, error: bound ? "no-matching-tab" : "no-page" };
   const p = getPort();
   if (p) p.postMessage({ type: "bridge_result", bid: m.bid, ok: !!r.ok, error: r.error, page: tab ? hostOf(tab) : undefined });
 }
