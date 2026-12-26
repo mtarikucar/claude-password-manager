@@ -237,7 +237,19 @@ After that `fill_credential` with `field: "otp"` and `page` fills the current co
 into one-digit-per-box fields. The key and the code are never returned to the agent. Keeping
 the key next to the password means the vault holds both factors, so protect it accordingly.
 
-Codes sent by SMS or e-mail never reach the vault: enter those yourself.
+### SMS and e-mail codes, from your phone
+
+Codes sent to you never reach the vault, and the agent has no tool to enter them. When you
+are away from the computer, you can type them on your phone instead:
+
+```bash
+pm-cli phone --bind <this computer's Tailscale IP> --allow <your phone's Tailscale IP>
+```
+
+Open the printed address on the phone. It lists the tabs that show a code field; type the
+code and the extension fills it in. The page binds to one private address, answers only the
+devices in `--allow`, cannot read the vault, and never logs a code. Use it only over an
+encrypted private network such as Tailscale: it is plain HTTP.
 
 ## Environment variables
 

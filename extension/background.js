@@ -12,7 +12,7 @@
 const HOST = "com.mtarikucar.ccpm";
 // Version of THIS worker's code. Must equal manifest.json "version" (checked by the tests):
 // the popup compares it with the manifest on disk to spot a stale worker.
-const WORKER_VERSION = "1.2.0";
+const WORKER_VERSION = "1.3.0";
 const MENU_TAG = "kisayol"; // entries with this tag appear under "Kasadan doldur"
 const SHORTCUT_ENTRY = "temel"; // entry filled by the keyboard shortcut (Alt+Shift+P)
 
@@ -31,6 +31,14 @@ function getPort() {
   port.onMessage.addListener((resp) => {
     if (resp && (resp.type === "bridge_fill" || resp.type === "bridge_fill_page")) {
       onBridgeFill(resp);
+      return;
+    }
+    if (resp && resp.type === "bridge_code_waiting") {
+      onCodeWaiting(resp);
+      return;
+    }
+    if (resp && resp.type === "bridge_fill_code") {
+      onFillCode(resp);
       return;
     }
     const rid = resp && resp._rid;
@@ -198,6 +206,51 @@ async function onBridgeFill(m) {
     : { ok: false, error: bound ? "no-matching-tab" : "no-page" };
   const p = getPort();
   if (p) p.postMessage({ type: "bridge_result", bid: m.bid, ok: !!r.ok, error: r.error, page: tab ? hostOf(tab) : undefined });
+}
+
+// ---- Codes typed by the user on the phone page -------------------------------
+
+/** Frame of a tab that shows a one-time-code field, or null. */
+async function codeFrame(tabId) {
+  try {
+    const target = { tabId, allFrames: true };
+    await chrome.scripting.executeScript({ target, files: ["content.js"] }); // no-op where it already runs
+    const results = await chrome.scripting.executeScript({
+      target,
+      func: () => typeof window.__ccpmHasCodeField === "function" && window.__ccpmHasCodeField(),
+    });
+    const hit = results.find((x) => x.result === true);
+    return hit ? hit.frameId : null;
+  } catch {
+    return null; // a page extensions may not touch
+  }
+}
+
+function bridgeReply(m, r) {
+  const p = getPort();
+  if (p) p.postMessage({ type: "bridge_result", bid: m.bid, ...r });
+}
+
+async function onCodeWaiting(m) {
+  const tabs = (await chrome.tabs.query({ discarded: false })).filter((t) => t.id && /^https?:/.test(t.url || ""));
+  // One hung tab must not hide the others.
+  const limit = (p) => Promise.race([p, new Promise((res) => setTimeout(() => res(null), 3000))]);
+  const frames = await Promise.all(tabs.map((t) => limit(codeFrame(t.id))));
+  const waiting = tabs
+    .filter((_t, i) => frames[i] !== null)
+    .sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0))
+    .map((t) => ({ tabId: t.id, page: hostOf(t) }));
+  bridgeReply(m, { ok: true, waiting });
+}
+
+async function onFillCode(m) {
+  const tab = await chrome.tabs.get(m.tabId).catch(() => null);
+  // The tab may have moved on since the phone listed it.
+  if (!tab || hostOf(tab) !== m.page) return bridgeReply(m, { ok: false, error: "no-matching-tab" });
+  const frameId = await codeFrame(tab.id);
+  if (frameId === null) return bridgeReply(m, { ok: false, error: "no-field", page: m.page });
+  const r = await fillInTab(tab, frameId, "otp", m.value);
+  bridgeReply(m, { ok: !!r.ok, error: r.error, page: m.page });
 }
 
 // ---- Right-click menu: "Kasadan doldur" -> entries tagged MENU_TAG ---------

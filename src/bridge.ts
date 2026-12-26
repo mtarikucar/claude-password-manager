@@ -36,6 +36,19 @@ export interface FillRequest {
   reason: string;
 }
 
+/** Requests from the phone page (see phone.ts), which carry a code the user typed. */
+export type CodeRequest =
+  | { op: "code_waiting" }
+  | { op: "fill_code"; tabId: number; page: string; code: string };
+
+export type BridgeRequest = FillRequest | CodeRequest;
+
+export interface WaitingTab {
+  tabId: number;
+  /** Hostname of the tab that shows a code field. */
+  page: string;
+}
+
 export interface FillResult {
   ok: boolean;
   /** Hostname of the page that was filled. */
@@ -43,6 +56,24 @@ export interface FillResult {
   /** Name of the entry that was used. */
   entry?: string;
   error?: string;
+  waiting?: WaitingTab[];
+}
+
+function validRequest(req: BridgeRequest | null): req is BridgeRequest {
+  if (!req || typeof req !== "object") return false;
+  switch (req.op) {
+    case "fill":
+      return typeof req.name_or_id === "string";
+    case "fill_on_page":
+    case "fill_otp_on_page":
+      return typeof req.name_or_id === "string" && typeof req.page === "string" && !!req.page;
+    case "code_waiting":
+      return true;
+    case "fill_code":
+      return Number.isInteger(req.tabId) && typeof req.page === "string" && !!req.page && typeof req.code === "string" && !!req.code;
+    default:
+      return false;
+  }
 }
 
 export function bridgeSocketPath(): string {
@@ -68,7 +99,7 @@ function socketAlive(path: string): Promise<boolean> {
  * serves it (Chrome can start a second host briefly, e.g. while a service worker restarts).
  */
 export async function startBridgeServer(
-  handler: (req: FillRequest) => Promise<FillResult>,
+  handler: (req: BridgeRequest) => Promise<FillResult>,
   path = bridgeSocketPath(),
 ): Promise<net.Server | null> {
   if (process.platform !== "win32" && existsSync(path)) {
@@ -84,7 +115,7 @@ export async function startBridgeServer(
       while ((nl = buf.indexOf("\n")) >= 0) {
         const line = buf.slice(0, nl);
         buf = buf.slice(nl + 1);
-        let req: FillRequest;
+        let req: BridgeRequest;
         try {
           req = JSON.parse(line);
         } catch {
@@ -94,8 +125,7 @@ export async function startBridgeServer(
         const reply = (res: FillResult) => {
           if (!conn.destroyed) conn.write(JSON.stringify(res) + "\n");
         };
-        const opOk = req?.op === "fill" || ((req?.op === "fill_on_page" || req?.op === "fill_otp_on_page") && typeof req.page === "string" && !!req.page);
-        if (!opOk || typeof req.name_or_id !== "string") {
+        if (!validRequest(req)) {
           reply({ ok: false, error: "bad-request" });
           continue;
         }
@@ -139,6 +169,14 @@ export async function startBridgeServer(
  */
 export function requestBrowserFill(
   req: FillRequest,
+  timeoutMs = 10000,
+  path = bridgeSocketPath(),
+): Promise<FillResult | null> {
+  return requestBridge(req, timeoutMs, path);
+}
+
+export function requestBridge(
+  req: BridgeRequest,
   timeoutMs = 10000,
   path = bridgeSocketPath(),
 ): Promise<FillResult | null> {
