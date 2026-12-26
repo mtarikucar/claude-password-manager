@@ -199,6 +199,9 @@ presses Enter. Two ways, chosen with `target` (default `auto`):
   only the entry's name; the host reads the value from the vault and the extension sets the
   focused field of the active tab (or the page's login field if none has focus). This needs
   no keystroke injection, so it also works on **Wayland**, where typing is blocked.
+  Pass `page` (e.g. `account.apple.com`) to fill only a tab on that site, in any window.
+  Without it the active tab of the last focused window is used, which is often not the tab
+  an agent is driving.
 - **`keyboard`** — types into whatever window has OS focus, like a password manager's
   auto-type. Windows and macOS use built-in tooling (`SendKeys` / `osascript`); Linux uses
   `xdotool`, which only reaches X11 windows (on GNOME Wayland even XWayland input needs a

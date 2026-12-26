@@ -77,6 +77,18 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
     const missing = await requestBrowserFill({ op: "fill", name_or_id: "nope", field: "password", reason: "e2e" }, 5000, sock);
     check("an unknown entry name is an error, nothing is sent", !!missing && missing.ok === false && fromHost.filter((m) => m.type === "bridge_fill").length === 2);
+
+    // Page-bound fills use their own message type, so a stale worker cannot misread them.
+    fromHost.length = 0;
+    const bound = requestBrowserFill({ op: "fill_on_page", page: "apple.com", name_or_id: "temel", field: "password", reason: "e2e" }, 5000, sock);
+    for (let i = 0; i < 30 && !fromHost.some((m) => m.type === "bridge_fill_page"); i++) await sleep(100);
+    const req = fromHost.find((m) => m.type === "bridge_fill_page");
+    check("a page-bound fill carries the page to the extension", !!req && req.page === "apple.com" && !fromHost.some((m) => m.type === "bridge_fill"));
+    host.stdin.write(encodeMessage({ type: "bridge_result", bid: req?.bid, ok: false, error: "no-matching-tab" }));
+    const boundRes = await bound;
+    check("no tab on that page is reported as an error", !!boundRes && !boundRes.ok && boundRes.error === "no-matching-tab");
+    const noPage = await requestBrowserFill({ op: "fill_on_page", name_or_id: "temel", field: "password", reason: "e2e" }, 5000, sock);
+    check("a page-bound fill without a page is rejected", !!noPage && !noPage.ok && noPage.error === "bad-request");
   } finally {
     host.stdin.end(); // Chrome closing the port ends the host
     await sleep(500);

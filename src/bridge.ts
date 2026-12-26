@@ -22,7 +22,14 @@ import { defaultVaultPath } from "./vault.js";
 export type FillField = "password" | "username";
 
 export interface FillRequest {
-  op: "fill";
+  /**
+   * "fill" targets the active tab of the last focused window. "fill_on_page" targets a tab
+   * on the site in `page`; it is a separate op so an older host rejects it instead of
+   * ignoring `page` and filling whatever tab happens to be active.
+   */
+  op: "fill" | "fill_on_page";
+  /** Hostname the tab must be on (subdomains match too). Required for "fill_on_page". */
+  page?: string;
   name_or_id: string;
   field: FillField;
   reason: string;
@@ -86,7 +93,8 @@ export async function startBridgeServer(
         const reply = (res: FillResult) => {
           if (!conn.destroyed) conn.write(JSON.stringify(res) + "\n");
         };
-        if (req?.op !== "fill" || typeof req.name_or_id !== "string") {
+        const opOk = req?.op === "fill" || (req?.op === "fill_on_page" && typeof req.page === "string" && !!req.page);
+        if (!opOk || typeof req.name_or_id !== "string") {
           reply({ ok: false, error: "bad-request" });
           continue;
         }

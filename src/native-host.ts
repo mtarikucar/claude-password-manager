@@ -15,6 +15,7 @@
  * When Chrome starts it, the host also serves the bridge socket (see bridge.ts): a fill
  * request from the MCP server is answered by reading the entry here and sending
  *   host -> extension  { type:"bridge_fill", bid, field, value }
+ *   host -> extension  { type:"bridge_fill_page", bid, field, value, page }  (only a tab on `page`)
  *   extension -> host  { type:"bridge_result", bid, ok, page?, error? }
  * so the value goes vault -> browser and never through the MCP client.
  */
@@ -136,7 +137,10 @@ async function bridgeFill(req: FillRequest): Promise<FillResult> {
       clearTimeout(timer);
       resolve({ ...r, entry: entry.name });
     });
-    send({ type: "bridge_fill", bid, field, value });
+    // A separate type for page-bound fills: a stale worker that does not know it stays
+    // silent (timeout) instead of filling the wrong tab.
+    if (req.op === "fill_on_page") send({ type: "bridge_fill_page", bid, field, value, page: req.page });
+    else send({ type: "bridge_fill", bid, field, value });
   });
 }
 
