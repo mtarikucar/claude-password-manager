@@ -6,8 +6,16 @@ const listEl = document.getElementById("list");
 // background worker until the extension is reloaded. If the worker is older than these
 // files, reload once so the bridge, menu and shortcut become active.
 async function ensureCurrentWorker() {
+  // Compare with the manifest file on disk: after `browser-install` the files are newer
+  // than what Chrome has loaded, and the loaded manifest would still say the old version.
+  let onDisk = chrome.runtime.getManifest().version;
+  try {
+    onDisk = (await (await fetch(chrome.runtime.getURL("manifest.json"), { cache: "no-store" })).json()).version;
+  } catch {
+    /* keep the loaded version */
+  }
   const v = await api({ __internal: "workerVersion" });
-  if (v && v.ok && v.version === chrome.runtime.getManifest().version) return true;
+  if (v && v.ok && v.version === onDisk) return true;
   statusEl.textContent = "Eklenti güncelleniyor…";
   chrome.runtime.reload();
   return false;

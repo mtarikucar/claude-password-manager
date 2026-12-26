@@ -10,6 +10,9 @@
  * the keyboard shortcut fills the entry named SHORTCUT_ENTRY.
  */
 const HOST = "com.mtarikucar.ccpm";
+// Version of THIS worker's code. Must equal manifest.json "version" (checked by the tests):
+// the popup compares it with the manifest on disk to spot a stale worker.
+const WORKER_VERSION = "1.1.1";
 const MENU_TAG = "kisayol"; // entries with this tag appear under "Kasadan doldur"
 const SHORTCUT_ENTRY = "temel"; // entry filled by the keyboard shortcut (Alt+Shift+P)
 
@@ -85,7 +88,7 @@ async function handleInternal(msg) {
     return { ok: true };
   }
   if (msg.__internal === "workerVersion") {
-    return { ok: true, version: chrome.runtime.getManifest().version };
+    return { ok: true, version: WORKER_VERSION };
   }
   return { ok: false, error: "unknown-internal" };
 }
@@ -117,10 +120,44 @@ function hostOf(tab) {
   }
 }
 
+/**
+ * Which frame should get the value. Login forms often live in an iframe (Apple, many
+ * SSO pages), so look at every frame: the one whose focused element is a text field wins
+ * (the page's top document then only sees the <iframe> as focused); otherwise the first
+ * frame with a password field, preferring the top frame.
+ */
+async function pickFrame(tabId) {
+  let results;
+  try {
+    results = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: () => {
+        let el = document.activeElement;
+        while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+        const skip = ["hidden", "checkbox", "radio", "submit", "button", "file", "image", "reset", "range", "color"];
+        const editable =
+          !!el && !el.disabled && !el.readOnly &&
+          (el.tagName === "TEXTAREA" || (el.tagName === "INPUT" && !skip.includes(el.type)));
+        return { focused: editable && document.hasFocus(), editable, password: !!document.querySelector('input[type="password"]') };
+      },
+    });
+  } catch {
+    return 0;
+  }
+  const r = (pred) => results.find((x) => x.result && pred(x.result));
+  const pick =
+    r((x) => x.focused) ||
+    results.find((x) => x.result && x.result.editable && x.frameId !== 0) ||
+    r((x) => x.editable) ||
+    results.find((x) => x.frameId === 0 && x.result && x.result.password) ||
+    r((x) => x.password);
+  return pick ? pick.frameId : 0;
+}
+
 /** Ask the content script in a tab/frame to put `value` into the focused field. */
 async function fillInTab(tab, frameId, field, value) {
   const msg = { __fillValue: true, field, value };
-  const opts = { frameId: frameId || 0 };
+  const opts = { frameId: frameId === undefined ? await pickFrame(tab.id) : frameId };
   try {
     return (await chrome.tabs.sendMessage(tab.id, msg, opts)) || { ok: false, error: "no-answer" };
   } catch {
@@ -137,7 +174,7 @@ async function fillInTab(tab, frameId, field, value) {
 // A fill request from Claude, relayed by the native host. The host already read the value.
 async function onBridgeFill(m) {
   const tab = await activeWebTab();
-  const r = tab ? await fillInTab(tab, 0, m.field, m.value) : { ok: false, error: "no-page" };
+  const r = tab ? await fillInTab(tab, undefined, m.field, m.value) : { ok: false, error: "no-page" };
   const p = getPort();
   if (p) p.postMessage({ type: "bridge_result", bid: m.bid, ok: !!r.ok, error: r.error, page: tab ? hostOf(tab) : undefined });
 }
@@ -193,7 +230,7 @@ chrome.commands.onCommand.addListener(async (command) => {
   const tab = await activeWebTab();
   if (!tab) return;
   const g = await nativeRequest({ type: "get", id: SHORTCUT_ENTRY });
-  if (g && g.ok && g.password) await fillInTab(tab, 0, "password", g.password);
+  if (g && g.ok && g.password) await fillInTab(tab, undefined, "password", g.password);
 });
 
 // ---- Startup and keep-alive --------------------------------------------------

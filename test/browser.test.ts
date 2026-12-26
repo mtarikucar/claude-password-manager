@@ -9,7 +9,7 @@ import { hostFromUrl, baseDomain, domainMatches } from "../src/domain.js";
 import { Vault } from "../src/vault.js";
 import { handleMessage } from "../src/native-host.js";
 import { startBridgeServer, requestBrowserFill, type FillRequest } from "../src/bridge.js";
-import { mkdtempSync, rmSync, writeFileSync, existsSync, statSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, existsSync, statSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -64,6 +64,17 @@ check("no stored url never matches", domainMatches(undefined, "https://tiktok.co
 
 function req(name: string): FillRequest {
   return { op: "fill", name_or_id: name, field: "password", reason: "test" };
+}
+
+// --- extension files stay consistent -------------------------------------
+{
+  const manifest = JSON.parse(readFileSync("extension/manifest.json", "utf8"));
+  const bg = readFileSync("extension/background.js", "utf8");
+  const workerVersion = bg.match(/const WORKER_VERSION = "([^"]+)"/)?.[1];
+  check("background WORKER_VERSION equals manifest version", workerVersion === manifest.version);
+  const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+  check("extension manifest version equals package version", manifest.version === pkg.version);
+  check("content script runs in all frames (login forms in iframes)", manifest.content_scripts[0].all_frames === true);
 }
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
