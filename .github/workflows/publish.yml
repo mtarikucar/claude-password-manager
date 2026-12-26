@@ -4,25 +4,34 @@ name: Publish to npm
 #   • manually — Actions tab → this workflow → "Run workflow" (works from mobile), or
 #   • by pushing a version tag like  v1.0.1
 #
-# Requires a repository secret NPM_TOKEN containing an npm Automation token, or a
-# Granular Access Token with read+write to the @mtarikucar scope (either bypasses
-# the 2FA-to-publish requirement).
+# Authentication, either:
+#   • npm trusted publishing (preferred, no token to expire): on npmjs.com open the
+#     package → Settings → Trusted Publisher → GitHub Actions, user "mtarikucar",
+#     repository "claude-password-manager", workflow "publish.yml"; or
+#   • a repository secret NPM_TOKEN with a Granular Access Token (read+write to @mtarikucar).
 on:
   workflow_dispatch:
   push:
     tags:
       - "v*.*.*"
 
+# id-token lets npm exchange the GitHub OIDC token (trusted publishing + provenance).
+permissions:
+  contents: read
+  id-token: write
+
 jobs:
   publish:
     name: Build, test and publish
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
-          node-version: 20
+          node-version: 24
           registry-url: "https://registry.npmjs.org"
+      - name: npm with trusted publishing support
+        run: npm install -g npm@^11.5.1
       - name: Install dependencies
         run: npm ci
       - name: Build
