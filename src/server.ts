@@ -28,6 +28,7 @@ import {
 } from "./vault.js";
 import { AuditLog } from "./audit.js";
 import { injectKeystrokes, shouldExposeReveal } from "./injector.js";
+import { requestBrowserFill } from "./bridge.js";
 import { resolveMaster } from "./master.js";
 
 const VAULT_PATH = defaultVaultPath();
@@ -151,35 +152,78 @@ server.registerTool(
 server.registerTool(
   "fill_credential",
   {
-    title: "Type a credential into the focused field (never returns it)",
+    title: "Fill a credential into the focused field (never returns it)",
     description:
-      "Auto-type a stored credential's password (or username) into whatever " +
-      "text field currently has OS focus. The value is TYPED, never returned — " +
-      "it never enters the client's context. Focus the target field first " +
-      "(same contract as a password manager's auto-type). Does NOT press Enter. " +
-      "Every call is audit-logged.",
+      "Put a stored credential's password (or username) into the field that has focus. " +
+      "The value is never returned — it never enters the client's context. " +
+      "In the browser (target 'browser', or 'auto' while the extension is connected) the " +
+      "extension sets the focused field of the active tab directly, which also works on " +
+      "Wayland; otherwise the value is TYPED into the OS-focused window. Any entry can be " +
+      "used by name, e.g. a reusable password saved as 'temel'. Focus the target field " +
+      "first; it does NOT press Enter or submit. Every call is audit-logged.",
     inputSchema: {
       name_or_id: z.string().describe("Exact credential name (case-insensitive) or its id"),
       field: z
         .enum(["password", "username"])
         .optional()
-        .describe("Which field to type; defaults to password"),
+        .describe("Which field to fill; defaults to password"),
+      target: z
+        .enum(["auto", "browser", "keyboard"])
+        .optional()
+        .describe(
+          "'browser': focused field of the active browser tab via the extension; " +
+            "'keyboard': type into the OS-focused window; " +
+            "'auto' (default): browser when the extension is connected, else keyboard",
+        ),
       reason: z
         .string()
         .min(3)
-        .describe("Why the credential is being typed — recorded in the audit log"),
+        .describe("Why the credential is being filled — recorded in the audit log"),
     },
   },
-  async ({ name_or_id, field, reason }) => {
+  async ({ name_or_id, field, target, reason }) => {
     const opened = await openVault();
     if ("error" in opened) return fail(opened.error);
     try {
       const entry = opened.vault.get(name_or_id);
       const which = field ?? "password";
       const value = which === "username" ? entry.username : entry.password;
-      if (!value) return fail(`Credential "${entry.name}" has no ${which} to type.`);
+      if (!value) return fail(`Credential "${entry.name}" has no ${which} to fill.`);
+      const mode = target ?? "auto";
+
+      if (mode !== "keyboard") {
+        // The native host reads the value itself; only the entry id crosses this socket.
+        const res = await requestBrowserFill({ op: "fill", name_or_id: entry.id, field: which, reason });
+        if (res) {
+          AUDIT.record(
+            "fill",
+            `${entry.name} [${entry.id}]`,
+            `${which} -> browser${res.page ? ` (${res.page})` : ""}${res.ok ? "" : ` FAILED: ${res.error}`}: ${reason}`,
+          );
+          if (res.ok) {
+            return ok(
+              `Filled the ${which} of "${entry.name}" into the focused field on ${res.page ?? "the active tab"} ` +
+                `(browser extension). The value never left the vault.`,
+            );
+          }
+          const hint =
+            res.error === "no-field"
+              ? " Click into the field in the browser first."
+              : res.error === "no-page"
+                ? " The active tab is not a web page."
+                : "";
+          return fail(`Browser fill failed: ${res.error}.${hint} (Use target "keyboard" for a non-browser window.)`);
+        }
+        if (mode === "browser") {
+          return fail(
+            "The browser extension is not connected. Open Chrome with the Claude Password Manager " +
+              "extension loaded (run `pm-cli browser-install` once).",
+          );
+        }
+      }
+
       await injectKeystrokes(value);
-      AUDIT.record("fill", `${entry.name} [${entry.id}]`, `${which}: ${reason}`);
+      AUDIT.record("fill", `${entry.name} [${entry.id}]`, `${which} -> keyboard: ${reason}`);
       return ok(
         `Typed the ${which} of "${entry.name}" into the focused window. ` +
           `The value never left the vault.`,

@@ -8,11 +8,15 @@
  *
  *   { type:"status" }                                  -> { ok, unlocked, count }
  *   { type:"query",  url }                             -> { ok, matches:[{id,name,username}] }
- *   { type:"get",    id }                              -> { ok, username, password }   (autofill)
+ *   { type:"get",    id }                              -> { ok, username, password }   (autofill; id may be a name)
  *   { type:"save",   name?, username?, password, url } -> { ok, id, updated? }          (capture)
+ *   { type:"list_tag", tag }                           -> { ok, entries:[{id,name,username}] } (context menu)
  *
- * Credentials flow only between the browser and the vault — no AI is involved,
- * so there is no plaintext boundary to cross.
+ * When Chrome starts it, the host also serves the bridge socket (see bridge.ts): a fill
+ * request from the MCP server is answered by reading the entry here and sending
+ *   host -> extension  { type:"bridge_fill", bid, field, value }
+ *   extension -> host  { type:"bridge_result", bid, ok, page?, error? }
+ * so the value goes vault -> browser and never through the MCP client.
  */
 import { existsSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -20,6 +24,7 @@ import { Vault, defaultVaultPath } from "./vault.js";
 import { resolveMaster } from "./master.js";
 import { encodeMessage, MessageReader } from "./native-messaging.js";
 import { hostFromUrl } from "./domain.js";
+import { startBridgeServer, type FillRequest, type FillResult } from "./bridge.js";
 
 const VAULT_PATH = defaultVaultPath();
 
@@ -69,6 +74,15 @@ export async function handleMessage(msg: Record<string, unknown>, vault: Vault |
         const e = vault.get(String(msg.id));
         return { ok: true, id: e.id, name: e.name, username: e.username ?? "", password: e.password ?? "" };
       }
+      case "list_tag": {
+        const tag = String(msg.tag ?? "");
+        if (!tag) return { ok: false, error: "no-tag" };
+        const entries = vault
+          .list({ tag })
+          .map((e) => ({ id: e.id, name: e.name, username: e.username ?? "" }))
+          .sort((a, b) => a.name.localeCompare(b.name));
+        return { ok: true, entries };
+      }
       case "save": {
         const password = typeof msg.password === "string" ? msg.password : "";
         if (!password) return { ok: false, error: "no-password" };
@@ -94,11 +108,55 @@ export async function handleMessage(msg: Record<string, unknown>, vault: Vault |
   }
 }
 
+const BRIDGE_TIMEOUT_MS = 8000;
+
+/** Fill requests from the MCP server waiting for the extension's answer, by bridge id. */
+const bridgePending = new Map<number, (r: FillResult) => void>();
+let bridgeSeq = 0;
+
+async function bridgeFill(req: FillRequest): Promise<FillResult> {
+  const vault = await openVault();
+  if (!vault) return { ok: false, error: "vault-locked" };
+  let entry;
+  try {
+    entry = vault.get(req.name_or_id);
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
+  }
+  const field = req.field === "username" ? "username" : "password";
+  const value = field === "username" ? entry.username : entry.password;
+  if (!value) return { ok: false, entry: entry.name, error: `"${entry.name}" has no ${field}` };
+  const bid = ++bridgeSeq;
+  return new Promise<FillResult>((resolve) => {
+    const timer = setTimeout(() => {
+      bridgePending.delete(bid);
+      resolve({ ok: false, entry: entry.name, error: "the browser did not answer" });
+    }, BRIDGE_TIMEOUT_MS);
+    bridgePending.set(bid, (r) => {
+      clearTimeout(timer);
+      resolve({ ...r, entry: entry.name });
+    });
+    send({ type: "bridge_fill", bid, field, value });
+  });
+}
+
 async function main(): Promise<void> {
   const reader = new MessageReader();
   process.stdin.on("data", (chunk: Buffer) => {
     for (const raw of reader.push(chunk)) {
       const msg = (raw ?? {}) as Record<string, unknown>;
+      if (msg.type === "bridge_result") {
+        const done = bridgePending.get(Number(msg.bid));
+        if (done) {
+          bridgePending.delete(Number(msg.bid));
+          done({
+            ok: msg.ok === true,
+            page: typeof msg.page === "string" ? msg.page : undefined,
+            error: typeof msg.error === "string" ? msg.error : undefined,
+          });
+        }
+        continue;
+      }
       // Re-open the vault per message so a vault created/rekeyed after launch is
       // picked up (resolveMaster memoises the OS key, so this stays cheap).
       openVault()
@@ -110,6 +168,8 @@ async function main(): Promise<void> {
   process.stdin.on("end", () => process.exit(0));
   // Keep the event loop alive.
   process.stdin.resume();
+  // Let the MCP server reach this browser. Failing to open the socket must not break autofill.
+  startBridgeServer(bridgeFill).catch(() => undefined);
 }
 
 // Only run the stdin loop when Chrome launches this file directly — importing it
