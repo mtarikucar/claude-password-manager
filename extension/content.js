@@ -4,9 +4,16 @@
  * background -> native host -> local vault; nothing is sent anywhere else.
  */
 (() => {
-  // The background may inject this script into a tab that already has it; run once.
-  if (window.__ccpmContentLoaded) return;
-  window.__ccpmContentLoaded = true;
+  // The background may inject this script into a frame that already runs it. Skip only
+  // if that earlier copy is still connected: after an extension reload it is orphaned.
+  if (typeof window.__ccpmAlive === "function" && window.__ccpmAlive()) return;
+  window.__ccpmAlive = () => {
+    try {
+      return !!chrome.runtime.id;
+    } catch {
+      return false;
+    }
+  };
 
   const api = (msg) => new Promise((res) => { try { chrome.runtime.sendMessage(msg, res); } catch { res(null); } });
   const host = location.hostname;
