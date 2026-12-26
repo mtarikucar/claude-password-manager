@@ -170,7 +170,8 @@ The extension also lets the agent fill named entries into the page and adds a
 right-click menu and a shortcut for them — see *Named entries* below.
 
 After updating the package, run `browser-install` again and press **Reload** on the
-extension in `chrome://extensions`.
+extension in `chrome://extensions` — or just open the extension's popup once: it notices
+when Chrome is still running the previous background worker and reloads itself.
 
 ---
 
