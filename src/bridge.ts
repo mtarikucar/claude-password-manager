@@ -19,16 +19,17 @@ import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { defaultVaultPath } from "./vault.js";
 
-export type FillField = "password" | "username";
+export type FillField = "password" | "username" | "otp";
 
 export interface FillRequest {
   /**
    * "fill" targets the active tab of the last focused window. "fill_on_page" targets a tab
    * on the site in `page`; it is a separate op so an older host rejects it instead of
-   * ignoring `page` and filling whatever tab happens to be active.
+   * ignoring `page` and filling whatever tab happens to be active. "fill_otp_on_page" is
+   * separate for the same reason: an older host would put the password into a code field.
    */
-  op: "fill" | "fill_on_page";
-  /** Hostname the tab must be on (subdomains match too). Required for "fill_on_page". */
+  op: "fill" | "fill_on_page" | "fill_otp_on_page";
+  /** Hostname the tab must be on (subdomains match too). Required for the "_on_page" ops. */
   page?: string;
   name_or_id: string;
   field: FillField;
@@ -93,7 +94,7 @@ export async function startBridgeServer(
         const reply = (res: FillResult) => {
           if (!conn.destroyed) conn.write(JSON.stringify(res) + "\n");
         };
-        const opOk = req?.op === "fill" || (req?.op === "fill_on_page" && typeof req.page === "string" && !!req.page);
+        const opOk = req?.op === "fill" || ((req?.op === "fill_on_page" || req?.op === "fill_otp_on_page") && typeof req.page === "string" && !!req.page);
         if (!opOk || typeof req.name_or_id !== "string") {
           reply({ ok: false, error: "bad-request" });
           continue;

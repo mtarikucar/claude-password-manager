@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { Vault } from "../src/vault.js";
 import { encodeMessage, MessageReader } from "../src/native-messaging.js";
 import { requestBrowserFill } from "../src/bridge.js";
+import { totpCode } from "../src/totp.js";
 
 let passed = 0;
 let failed = 0;
@@ -38,6 +39,9 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const v = new Vault(vaultPath, "master");
   v.init();
   v.add({ name: "temel", username: "me@example.com", password: "s3cret-base", tags: ["kisayol"] });
+
+  const TOTP = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+  v.update("temel", { totp: TOTP });
 
   const host = spawn(process.execPath, [join(process.cwd(), "dist", "native-host.js")], {
     env: { ...process.env, CCPM_VAULT_PATH: vaultPath, CCPM_MASTER_PASSWORD: "master", CCPM_BRIDGE_SOCKET: sock },
@@ -89,6 +93,19 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
     check("no tab on that page is reported as an error", !!boundRes && !boundRes.ok && boundRes.error === "no-matching-tab");
     const noPage = await requestBrowserFill({ op: "fill_on_page", name_or_id: "temel", field: "password", reason: "e2e" }, 5000, sock);
     check("a page-bound fill without a page is rejected", !!noPage && !noPage.ok && noPage.error === "bad-request");
+
+    // One-time codes: the extension gets a code, never the key; the MCP side gets neither.
+    fromHost.length = 0;
+    const otpReq = requestBrowserFill({ op: "fill_otp_on_page", page: "example.com", name_or_id: "temel", field: "otp", reason: "e2e" }, 15000, sock);
+    for (let i = 0; i < 80 && !fromHost.some((m) => m.type === "bridge_fill_page"); i++) await sleep(100);
+    const otpMsg = fromHost.find((m) => m.type === "bridge_fill_page");
+    check("a code request sends the current code, not the key or password", !!otpMsg && otpMsg.field === "otp" && otpMsg.value === totpCode(TOTP));
+    host.stdin.write(encodeMessage({ type: "bridge_result", bid: otpMsg?.bid, ok: true, page: "example.com" }));
+    const otpRes = await otpReq;
+    check("the MCP side never receives the code", !!otpRes && otpRes.ok && !JSON.stringify(otpRes).includes(otpMsg.value));
+    v.update("temel", { totp: undefined });
+    const noKey = await requestBrowserFill({ op: "fill_otp_on_page", page: "example.com", name_or_id: "temel", field: "otp", reason: "e2e" }, 5000, sock);
+    check("an entry without a key fails instead of filling the password", !!noKey && !noKey.ok && noKey.error === "no-totp");
   } finally {
     host.stdin.end(); // Chrome closing the port ends the host
     await sleep(500);

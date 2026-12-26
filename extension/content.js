@@ -178,8 +178,42 @@
     return field === "username" ? login.user : login.pw;
   }
 
+  const isTextInput = (el) =>
+    el instanceof HTMLInputElement && visible(el) && !el.readOnly && TEXT_TYPES.includes(el.type || "");
+
+  /**
+   * Put a one-time code into the focused field, or the page's one-time-code field. A code
+   * split over one-character boxes gets one digit per box. Never falls back to a password field.
+   */
+  function fillOtp(code) {
+    const active = focusedElement();
+    const first = isTextInput(active)
+      ? active
+      : [...document.querySelectorAll('input[autocomplete~="one-time-code"]')].find(isTextInput);
+    if (!first) return false;
+    if (first.maxLength !== 1) {
+      setValue(first, code);
+      return true;
+    }
+    let boxes = [];
+    for (let p = first.parentElement; p && boxes.length < code.length; p = p.parentElement) {
+      boxes = [...p.querySelectorAll("input")].filter((i) => isTextInput(i) && i.maxLength === 1);
+    }
+    if (boxes.length !== code.length) return false;
+    boxes.forEach((box, i) => {
+      box.focus();
+      setValue(box, code[i]);
+    });
+    return true;
+  }
+
   chrome.runtime.onMessage.addListener((msg, _s, resp) => {
     if (!msg || !msg.__fillValue) return undefined;
+    if (msg.field === "otp") {
+      const done = typeof msg.value === "string" && fillOtp(msg.value);
+      resp(done ? { ok: true } : { ok: false, error: "no-field" });
+      return undefined;
+    }
     const el = fillTarget(msg.field);
     if (!el || typeof msg.value !== "string") {
       resp({ ok: false, error: "no-field" });

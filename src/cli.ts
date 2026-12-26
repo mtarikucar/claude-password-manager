@@ -24,6 +24,7 @@ import { Vault, WrongPasswordError, generatePassword, defaultVaultPath, auditLog
 import { storeOsSecret } from "./oskey.js";
 import { resolveMaster } from "./master.js";
 import { browserInstall } from "./browser-install.js";
+import { parseTotp } from "./totp.js";
 
 const VAULT_PATH = defaultVaultPath();
 
@@ -203,6 +204,7 @@ async function main() {
       console.log(`name:     ${e.name}`);
       console.log(`username: ${e.username ?? "—"}`);
       console.log(`password: ${e.password ?? "—"}`);
+      console.log(`2FA key:  ${e.totp ? "stored" : "—"}`);
       console.log(`url:      ${e.url ?? "—"}`);
       console.log(`notes:    ${e.notes ?? "—"}`);
       console.log(`tags:     ${e.tags.join(", ") || "—"}`);
@@ -221,6 +223,23 @@ async function main() {
       if (typeof flags.tags === "string") patch.tags = flags.tags.split(",").map((s) => s.trim());
       const e = vault.update(key, patch);
       console.log(`Updated "${e.name}" (id ${e.id}).`);
+      return;
+    }
+    case "otp": {
+      const key = positional[0];
+      if (!key) return usage("otp needs a <name|id>");
+      const vault = await open();
+      const entry = vault.get(key);
+      if (flags.remove) {
+        vault.update(entry.id, { totp: undefined });
+        console.log(`Removed the authenticator key of "${entry.name}".`);
+        return;
+      }
+      // Read from the prompt or stdin only, so the key never lands in shell history.
+      const secret = (await prompt("Authenticator setup key (or otpauth:// link): ", true)).trim();
+      parseTotp(secret);
+      vault.update(entry.id, { totp: secret });
+      console.log(`Stored the authenticator key of "${entry.name}".`);
       return;
     }
     case "rm": {
@@ -299,6 +318,7 @@ function usage(msg?: string) {
       "  list [query]               list credentials (no passwords)",
       "  get <name|id>              show one credential including its password",
       "  update <name|id> [flags]   change fields (--name --user --pass --url --notes --tags)",
+      "  otp <name|id> [--remove]   store a site's authenticator-app key, to fill its 2FA codes",
       "  rm <name|id>               delete a credential",
       "  passwd                     change the master password",
       "  gen [length]               print a strong password (not stored)",
