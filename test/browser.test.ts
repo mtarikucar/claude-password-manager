@@ -8,7 +8,8 @@ import { encodeMessage, MessageReader } from "../src/native-messaging.js";
 import { hostFromUrl, baseDomain, domainMatches } from "../src/domain.js";
 import { Vault } from "../src/vault.js";
 import { handleMessage } from "../src/native-host.js";
-import { mkdtempSync, rmSync } from "node:fs";
+import { startBridgeServer, requestBrowserFill, type FillRequest } from "../src/bridge.js";
+import { mkdtempSync, rmSync, writeFileSync, existsSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -61,6 +62,10 @@ check("sibling subdomains match by base", domainMatches("https://developers.tikt
 check("different sites do not match", domainMatches("https://github.com", "https://gitlab.com") === false);
 check("no stored url never matches", domainMatches(undefined, "https://tiktok.com") === false);
 
+function req(name: string): FillRequest {
+  return { op: "fill", name_or_id: name, field: "password", reason: "test" };
+}
+
 /* eslint-disable @typescript-eslint/no-explicit-any */
 (async () => {
   // --- native host message handling (against a temp password vault) --------
@@ -93,8 +98,65 @@ check("no stored url never matches", domainMatches(undefined, "https://tiktok.co
 
     const noPw = (await handleMessage({ type: "save", url: "https://x.com", password: "" }, vault)) as any;
     check("host save: refuses an empty password", noPw.ok === false);
+
+    // --- named entries for the right-click menu and the shortcut -------------
+    vault.add({ name: "temel", username: "me@example.com", password: "base", tags: ["kisayol"] });
+    vault.add({ name: "is", password: "work", tags: ["Kisayol", "work"] });
+    const lt = (await handleMessage({ type: "list_tag", tag: "kisayol" }, vault)) as any;
+    check(
+      "host list_tag: only tagged entries, sorted, case-insensitive tag",
+      lt.ok && lt.entries.length === 2 && lt.entries[0].name === "is" && lt.entries[1].name === "temel",
+    );
+    check("host list_tag: never includes passwords", lt.entries.every((e: any) => !("password" in e)));
+    const noTag = (await handleMessage({ type: "list_tag" }, vault)) as any;
+    check("host list_tag: requires a tag", noTag.ok === false);
+    const byName = (await handleMessage({ type: "get", id: "TEMEL" }, vault)) as any;
+    check("host get: accepts an entry name (shortcut fills 'temel')", byName.ok && byName.password === "base");
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+
+  // --- bridge socket: MCP server -> native host ----------------------------
+  if (process.platform !== "win32") {
+    const bdir = mkdtempSync(join(tmpdir(), "ccpm-bridge-"));
+    const sock = join(bdir, "bridge.sock");
+    try {
+      check("bridge: no socket -> null (falls back to typing)", (await requestBrowserFill(req("x"), 2000, sock)) === null);
+
+      const seen: FillRequest[] = [];
+      const server = await startBridgeServer(async (r) => {
+        seen.push(r);
+        return r.name_or_id === "temel" ? { ok: true, page: "example.com" } : { ok: false, error: "no-field" };
+      }, sock);
+      check("bridge: server starts", server !== null);
+      check("bridge: socket is owner-only (0600)", (statSync(sock).mode & 0o777) === 0o600);
+
+      const good = await requestBrowserFill(req("temel"), 2000, sock);
+      check("bridge: request reaches the host and the result comes back", !!good && good.ok && good.page === "example.com");
+      check("bridge: only name, field and reason cross the socket", seen.length === 1 && Object.keys(seen[0]).sort().join() === "field,name_or_id,op,reason");
+      const bad = await requestBrowserFill(req("other"), 2000, sock);
+      check("bridge: a failed fill is reported, not swallowed", !!bad && bad.ok === false && bad.error === "no-field");
+
+      const second = await startBridgeServer(async () => ({ ok: true }), sock);
+      check("bridge: a second host does not steal a live socket", second === null);
+
+      await new Promise<void>((r) => server!.close(() => r()));
+      check("bridge: socket file removed on close", !existsSync(sock));
+
+      writeFileSync(sock, "stale"); // left behind by a crashed host
+      const again = await startBridgeServer(async () => ({ ok: true, page: "x" }), sock);
+      check("bridge: a stale socket file is replaced", again !== null);
+      const viaStale = await requestBrowserFill(req("any"), 2000, sock);
+      check("bridge: works after replacing the stale file", !!viaStale && viaStale.ok === true);
+      await new Promise<void>((r) => again!.close(() => r()));
+
+      const slow = await startBridgeServer(() => new Promise(() => undefined), sock);
+      const timedOut = await requestBrowserFill(req("temel"), 300, sock);
+      check("bridge: a browser that never answers times out", !!timedOut && timedOut.ok === false && /timeout/.test(timedOut.error ?? ""));
+      await new Promise<void>((r) => slow!.close(() => r()));
+    } finally {
+      rmSync(bdir, { recursive: true, force: true });
+    }
   }
 
   console.log(`\n${passed} passed, ${failed} failed`);

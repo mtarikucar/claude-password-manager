@@ -166,6 +166,11 @@ Then load it once:
 
 Now log into any site — a save banner appears; next time the login autofills.
 Uses the same OS-protected vault as the CLI/MCP, so there's nothing else to set up.
+The extension also lets the agent fill named entries into the page and adds a
+right-click menu and a shortcut for them — see *Named entries* below.
+
+After updating the package, run `browser-install` again and press **Reload** on the
+extension in `chrome://extensions`.
 
 ---
 
@@ -175,7 +180,7 @@ Uses the same OS-protected vault as the CLI/MCP, so there's nothing else to set 
 |------|-------------------|----------|---------|
 | `vault_status` | no | no | Lock state, path, entry count |
 | `list_credentials` | **no** | no | Browse entries by name/user/url/tag |
-| `fill_credential` | **no** — types it into the focused field | no | Auto-type a secret without returning it |
+| `fill_credential` | **no** — fills/types it into the focused field | no | Put a secret into a field without returning it (browser extension or auto-type) |
 | `get_credential` | **yes** (opt-in `CCPM_ALLOW_REVEAL=1`, logged, needs reason) | no | Return one secret to the client |
 | `add_credential` | returns generated pw | yes | Store a new credential |
 | `update_credential` | no | yes | Change fields of an entry |
@@ -185,13 +190,35 @@ Uses the same OS-protected vault as the CLI/MCP, so there's nothing else to set 
 `pm-cli` mirrors these for terminal use: `init`, `add`, `list`, `get`,
 `update`, `rm`, `passwd` (change master password), `gen`, `path`.
 
-**About `fill_credential` (auto-type).** It types the secret into whatever
-window currently has focus — like a password manager's auto-type — so focus the
-target field first; it never presses Enter. The plaintext is written to the OS
-helper on stdin and is **never** returned to the agent or written to the log
-(only the entry name + reason are). Windows and macOS use built-in tooling
-(`SendKeys` / `osascript`); Linux uses `xdotool` (X11), so `apt install xdotool`
-if it is missing.
+**About `fill_credential`.** It puts the secret into the field that has focus and never
+presses Enter. Two ways, chosen with `target` (default `auto`):
+
+- **`browser`** — when Chrome/Edge is open with the extension loaded, the native host
+  serves a small owner-only socket next to the vault (`bridge.sock`). The MCP server sends
+  only the entry's name; the host reads the value from the vault and the extension sets the
+  focused field of the active tab (or the page's login field if none has focus). This needs
+  no keystroke injection, so it also works on **Wayland**, where typing is blocked.
+- **`keyboard`** — types into whatever window has OS focus, like a password manager's
+  auto-type. Windows and macOS use built-in tooling (`SendKeys` / `osascript`); Linux uses
+  `xdotool`, which only reaches X11 windows (on GNOME Wayland even XWayland input needs a
+  portal grant, so prefer `browser` there).
+
+`auto` uses the browser whenever the extension is connected and falls back to typing
+otherwise. Either way the plaintext is never returned to the agent or written to the log
+(only the entry name, the target, the page and the reason are).
+
+### Named entries
+
+Any entry can be filled by name, so reusable passwords can live under short names —
+for example `temel` for a base password used on new sites, plus `is`, `banka`, … with no
+limit. Ask *"click the password field, then fill `temel`"* and the agent calls
+`fill_credential` with that name. In the browser:
+
+- **Right-click any field → "Kasadan doldur"** lists every entry tagged **`kisayol`**,
+  each with *Parola* and *Kullanıcı adı*. Tag an entry with `pm-cli update <name> --tags kisayol`;
+  the menu refreshes within a minute (or use *↻ Listeyi yenile*).
+- **Alt+Shift+P** fills the password of the entry named **`temel`** into the focused field
+  (change the key at `chrome://extensions/shortcuts`).
 
 ## Environment variables
 

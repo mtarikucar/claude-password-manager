@@ -1,0 +1,164 @@
+/**
+ * Bridge from the MCP server to the browser extension, so `fill_credential` can put a
+ * value into the focused field of the page in the browser without typing keystrokes.
+ * Keystroke injection is blocked or gated on modern desktops (GNOME on Wayland drops
+ * XTEST input unless a portal grants it), but the extension can set a field directly.
+ *
+ *   MCP server --(local socket, one JSON line each way)--> native host
+ *   native host --(native messaging)--> extension --> content script fills the field
+ *
+ * The MCP server sends only the entry's name or id; the native host reads the secret
+ * from the vault itself, so the value never passes through the MCP client.
+ *
+ * The socket lives next to the vault (0600, same user only). On Windows a named pipe
+ * scoped to the user name is used instead.
+ */
+import net from "node:net";
+import { chmodSync, existsSync, unlinkSync } from "node:fs";
+import { userInfo } from "node:os";
+import { dirname, join } from "node:path";
+import { defaultVaultPath } from "./vault.js";
+
+export type FillField = "password" | "username";
+
+export interface FillRequest {
+  op: "fill";
+  name_or_id: string;
+  field: FillField;
+  reason: string;
+}
+
+export interface FillResult {
+  ok: boolean;
+  /** Hostname of the page that was filled. */
+  page?: string;
+  /** Name of the entry that was used. */
+  entry?: string;
+  error?: string;
+}
+
+export function bridgeSocketPath(): string {
+  if (process.env.CCPM_BRIDGE_SOCKET) return process.env.CCPM_BRIDGE_SOCKET;
+  if (process.platform === "win32") return `\\\\.\\pipe\\ccpm-bridge-${userInfo().username}`;
+  return join(dirname(defaultVaultPath()), "bridge.sock");
+}
+
+/** Is another process already serving this socket? */
+function socketAlive(path: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const c = net.connect(path);
+    c.once("connect", () => {
+      c.destroy();
+      resolve(true);
+    });
+    c.once("error", () => resolve(false));
+  });
+}
+
+/**
+ * Serve fill requests on the bridge socket. Returns null when another live host already
+ * serves it (Chrome can start a second host briefly, e.g. while a service worker restarts).
+ */
+export async function startBridgeServer(
+  handler: (req: FillRequest) => Promise<FillResult>,
+  path = bridgeSocketPath(),
+): Promise<net.Server | null> {
+  if (process.platform !== "win32" && existsSync(path)) {
+    if (await socketAlive(path)) return null;
+    unlinkSync(path); // left behind by a host that crashed
+  }
+  const server = net.createServer((conn) => {
+    let buf = "";
+    conn.setEncoding("utf8");
+    conn.on("data", (chunk: string) => {
+      buf += chunk;
+      let nl: number;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        let req: FillRequest;
+        try {
+          req = JSON.parse(line);
+        } catch {
+          conn.write(JSON.stringify({ ok: false, error: "bad-request" }) + "\n");
+          continue;
+        }
+        const reply = (res: FillResult) => {
+          if (!conn.destroyed) conn.write(JSON.stringify(res) + "\n");
+        };
+        if (req?.op !== "fill" || typeof req.name_or_id !== "string") {
+          reply({ ok: false, error: "bad-request" });
+          continue;
+        }
+        handler(req).then(reply, (err) => reply({ ok: false, error: String((err as Error)?.message ?? err) }));
+      }
+    });
+    conn.on("error", () => conn.destroy());
+  });
+  // Create the socket owner-only from the start (no window where it is world-accessible).
+  const oldMask = process.umask(0o077);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(path, () => resolve());
+    });
+  } finally {
+    process.umask(oldMask);
+  }
+  if (process.platform !== "win32") {
+    try {
+      chmodSync(path, 0o600);
+    } catch {
+      /* best effort */
+    }
+    const cleanup = () => {
+      try {
+        unlinkSync(path);
+      } catch {
+        /* already gone */
+      }
+    };
+    process.once("exit", cleanup);
+    server.once("close", cleanup);
+  }
+  return server;
+}
+
+/**
+ * Ask the browser (through the native host) to fill a field. Resolves to null when no
+ * extension is connected, so the caller can fall back to typing.
+ */
+export function requestBrowserFill(
+  req: FillRequest,
+  timeoutMs = 10000,
+  path = bridgeSocketPath(),
+): Promise<FillResult | null> {
+  return new Promise((resolve) => {
+    if (process.platform !== "win32" && !existsSync(path)) return resolve(null);
+    let settled = false;
+    let buf = "";
+    const done = (v: FillResult | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      c.destroy();
+      resolve(v);
+    };
+    const c = net.connect(path);
+    const timer = setTimeout(() => done({ ok: false, error: "timeout waiting for the browser" }), timeoutMs);
+    c.setEncoding("utf8");
+    c.once("connect", () => c.write(JSON.stringify(req) + "\n"));
+    c.on("data", (chunk: string) => {
+      buf += chunk;
+      const nl = buf.indexOf("\n");
+      if (nl < 0) return;
+      try {
+        done(JSON.parse(buf.slice(0, nl)));
+      } catch {
+        done({ ok: false, error: "bad reply from the native host" });
+      }
+    });
+    // ENOENT / ECONNREFUSED: nobody is serving the socket (browser closed).
+    c.once("error", () => done(null));
+  });
+}

@@ -4,6 +4,10 @@
  * background -> native host -> local vault; nothing is sent anywhere else.
  */
 (() => {
+  // The background may inject this script into a tab that already has it; run once.
+  if (window.__ccpmContentLoaded) return;
+  window.__ccpmContentLoaded = true;
+
   const api = (msg) => new Promise((res) => { try { chrome.runtime.sendMessage(msg, res); } catch { res(null); } });
   const host = location.hostname;
   const focused = new WeakSet();
@@ -27,7 +31,9 @@
   }
 
   function setValue(input, value) {
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+    // Use the native setter so frameworks (React, Vue...) notice the change.
+    const proto = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, "value").set;
     setter.call(input, value);
     input.dispatchEvent(new Event("input", { bubbles: true }));
     input.dispatchEvent(new Event("change", { bubbles: true }));
@@ -143,6 +149,38 @@
       resp({ ok: !!login });
     })();
     return true;
+  });
+
+  // ---- Fill a value into the focused field (Claude bridge, menu, shortcut) --
+  const TEXT_TYPES = ["text", "email", "tel", "password", "search", "url", "number", ""];
+
+  /** The element that has focus, looking inside open shadow roots. */
+  function focusedElement() {
+    let el = document.activeElement;
+    while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+    return el;
+  }
+
+  function fillTarget(field) {
+    const el = focusedElement();
+    if (el instanceof HTMLTextAreaElement && !el.disabled && !el.readOnly) return el;
+    if (el instanceof HTMLInputElement && !el.disabled && !el.readOnly && TEXT_TYPES.includes(el.type || "")) return el;
+    // Nothing editable has focus: use the page's login form.
+    const login = findLogin();
+    if (!login) return null;
+    return field === "username" ? login.user : login.pw;
+  }
+
+  chrome.runtime.onMessage.addListener((msg, _s, resp) => {
+    if (!msg || !msg.__fillValue) return undefined;
+    const el = fillTarget(msg.field);
+    if (!el || typeof msg.value !== "string") {
+      resp({ ok: false, error: "no-field" });
+      return undefined;
+    }
+    setValue(el, msg.value);
+    resp({ ok: true });
+    return undefined;
   });
 
   // ---- On load, re-offer a save that a navigation interrupted -------------

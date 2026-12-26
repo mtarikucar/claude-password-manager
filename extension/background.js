@@ -2,8 +2,16 @@
  * Background service worker — the only part that talks to the native host.
  * Keeps ONE persistent connection so the vault's OS key is resolved once, and
  * correlates requests/responses by id. Passwords flow browser <-> vault only.
+ *
+ * The connection is opened at startup and kept alive, because the native host also
+ * serves the bridge socket: when Claude asks to fill an entry, the host sends
+ * { type:"bridge_fill" } here and this worker fills the focused field of the active tab.
+ * Entries tagged MENU_TAG are offered in the right-click menu of editable fields, and
+ * the keyboard shortcut fills the entry named SHORTCUT_ENTRY.
  */
 const HOST = "com.mtarikucar.ccpm";
+const MENU_TAG = "kisayol"; // entries with this tag appear under "Kasadan doldur"
+const SHORTCUT_ENTRY = "temel"; // entry filled by the keyboard shortcut (Alt+Shift+P)
 
 let port = null;
 let seq = 0;
@@ -18,6 +26,10 @@ function getPort() {
     return null;
   }
   port.onMessage.addListener((resp) => {
+    if (resp && resp.type === "bridge_fill") {
+      onBridgeFill(resp);
+      return;
+    }
     const rid = resp && resp._rid;
     const resolve = pending.get(rid);
     if (resolve) {
@@ -78,6 +90,120 @@ async function handleInternal(msg) {
 // Content script and popup funnel their requests through here.
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg && msg.__internal) handleInternal(msg).then(sendResponse);
-  else nativeRequest(msg).then(sendResponse);
+  else
+    nativeRequest(msg).then((resp) => {
+      if (msg && msg.type === "save" && resp && resp.ok) scheduleMenu();
+      sendResponse(resp);
+    });
   return true; // keep the channel open for the async response
 });
+
+// ---- Filling a field in a tab ---------------------------------------------
+
+async function activeWebTab() {
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (!tab || !tab.id || !/^https?:/.test(tab.url || "")) return null;
+  return tab;
+}
+
+function hostOf(tab) {
+  try {
+    return new URL(tab.url).hostname;
+  } catch {
+    return "";
+  }
+}
+
+/** Ask the content script in a tab/frame to put `value` into the focused field. */
+async function fillInTab(tab, frameId, field, value) {
+  const msg = { __fillValue: true, field, value };
+  const opts = { frameId: frameId || 0 };
+  try {
+    return (await chrome.tabs.sendMessage(tab.id, msg, opts)) || { ok: false, error: "no-answer" };
+  } catch {
+    // The tab was opened before the extension was (re)loaded: inject the content script and retry.
+    try {
+      await chrome.scripting.executeScript({ target: { tabId: tab.id, frameIds: [opts.frameId] }, files: ["content.js"] });
+      return (await chrome.tabs.sendMessage(tab.id, msg, opts)) || { ok: false, error: "no-answer" };
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e) };
+    }
+  }
+}
+
+// A fill request from Claude, relayed by the native host. The host already read the value.
+async function onBridgeFill(m) {
+  const tab = await activeWebTab();
+  const r = tab ? await fillInTab(tab, 0, m.field, m.value) : { ok: false, error: "no-page" };
+  const p = getPort();
+  if (p) p.postMessage({ type: "bridge_result", bid: m.bid, ok: !!r.ok, error: r.error, page: tab ? hostOf(tab) : undefined });
+}
+
+// ---- Right-click menu: "Kasadan doldur" -> entries tagged MENU_TAG ---------
+
+const ignoreError = () => void chrome.runtime.lastError;
+let menuSignature = null;
+let menuBuild = Promise.resolve();
+
+async function rebuildMenu(onlyIfChanged) {
+  const r = await nativeRequest({ type: "list_tag", tag: MENU_TAG });
+  const entries = (r && r.ok && r.entries) || [];
+  const signature = JSON.stringify(entries);
+  if (onlyIfChanged && signature === menuSignature) return;
+  menuSignature = signature;
+  await chrome.contextMenus.removeAll();
+  const add = (props) => chrome.contextMenus.create({ contexts: ["editable"], ...props }, ignoreError);
+  add({ id: "ccpm", title: "Kasadan doldur" });
+  if (entries.length === 0) {
+    add({ id: "ccpm-empty", parentId: "ccpm", title: `('${MENU_TAG}' etiketli kayıt yok)`, enabled: false });
+  }
+  for (const e of entries) {
+    add({ id: `e|${e.id}`, parentId: "ccpm", title: e.name });
+    add({ id: `p|${e.id}`, parentId: `e|${e.id}`, title: "Parola" });
+    if (e.username) add({ id: `u|${e.id}`, parentId: `e|${e.id}`, title: `Kullanıcı adı (${e.username})` });
+  }
+  add({ id: "ccpm-sep", parentId: "ccpm", type: "separator" });
+  add({ id: "ccpm-refresh", parentId: "ccpm", title: "↻ Listeyi yenile" });
+}
+
+// Serialised so two rebuilds never interleave (duplicate menu ids).
+function scheduleMenu(onlyIfChanged = false) {
+  menuBuild = menuBuild.then(() => rebuildMenu(onlyIfChanged)).catch(() => undefined);
+}
+
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  const id = String(info.menuItemId);
+  if (id === "ccpm-refresh") return scheduleMenu();
+  const [kind, entryId] = id.split("|");
+  if ((kind !== "p" && kind !== "u") || !tab) return;
+  const g = await nativeRequest({ type: "get", id: entryId });
+  if (!g || !g.ok) return;
+  const field = kind === "u" ? "username" : "password";
+  const value = field === "username" ? g.username : g.password;
+  if (value) await fillInTab(tab, info.frameId, field, value);
+});
+
+// ---- Keyboard shortcut: fill SHORTCUT_ENTRY's password ---------------------
+
+chrome.commands.onCommand.addListener(async (command) => {
+  if (command !== "fill-temel") return;
+  const tab = await activeWebTab();
+  if (!tab) return;
+  const g = await nativeRequest({ type: "get", id: SHORTCUT_ENTRY });
+  if (g && g.ok && g.password) await fillInTab(tab, 0, "password", g.password);
+});
+
+// ---- Startup and keep-alive --------------------------------------------------
+// An open native-messaging port keeps this worker alive; the alarm reconnects if the
+// host ever exits and picks up newly tagged entries for the menu.
+
+chrome.alarms.create("ccpm-keepalive", { periodInMinutes: 1 });
+chrome.alarms.onAlarm.addListener((a) => {
+  if (a.name !== "ccpm-keepalive") return;
+  getPort();
+  scheduleMenu(true);
+});
+chrome.runtime.onInstalled.addListener(() => scheduleMenu());
+chrome.runtime.onStartup.addListener(() => scheduleMenu());
+getPort();
+scheduleMenu();
