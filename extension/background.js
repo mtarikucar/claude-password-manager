@@ -84,6 +84,9 @@ async function handleInternal(msg) {
     await chrome.storage.session.remove(key);
     return { ok: true };
   }
+  if (msg.__internal === "workerVersion") {
+    return { ok: true, version: chrome.runtime.getManifest().version };
+  }
   return { ok: false, error: "unknown-internal" };
 }
 

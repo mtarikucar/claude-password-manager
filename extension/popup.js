@@ -2,7 +2,19 @@ const api = (msg) => new Promise((res) => chrome.runtime.sendMessage(msg, res));
 const statusEl = document.getElementById("status");
 const listEl = document.getElementById("list");
 
+// After an update of an unpacked extension Chrome can keep running the previous
+// background worker until the extension is reloaded. If the worker is older than these
+// files, reload once so the bridge, menu and shortcut become active.
+async function ensureCurrentWorker() {
+  const v = await api({ __internal: "workerVersion" });
+  if (v && v.ok && v.version === chrome.runtime.getManifest().version) return true;
+  statusEl.textContent = "Eklenti güncelleniyor…";
+  chrome.runtime.reload();
+  return false;
+}
+
 async function main() {
+  if (!(await ensureCurrentWorker())) return;
   const st = await api({ type: "status" });
   if (!st || !st.ok) {
     statusEl.textContent = "Native host bulunamadı — `pm-cli browser-install` çalıştır.";
