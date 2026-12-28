@@ -12,7 +12,7 @@
 const HOST = "com.mtarikucar.ccpm";
 // Version of THIS worker's code. Must equal manifest.json "version" (checked by the tests):
 // the popup compares it with the manifest on disk to spot a stale worker.
-const WORKER_VERSION = "1.4.2";
+const WORKER_VERSION = "1.4.3";
 const MENU_TAG = "kisayol"; // entries with this tag appear under "Kasadan doldur"
 const SHORTCUT_ENTRY = "temel"; // entry filled by the keyboard shortcut (Alt+Shift+P)
 
@@ -361,10 +361,10 @@ async function selectAt(tabId, p, index) {
 async function tabAction(m) {
   if (m.action === "hand") {
     const want = String(m.title || "").toLocaleLowerCase("tr");
-    const tabs = (await tabsOnPage(m.page)).filter((t) => (t.title || "").toLocaleLowerCase("tr").includes(want));
+    const tabs = (await tabsOnPage(m.page)).filter((t) => (t.title || "").toLocaleLowerCase("tr").includes(want) && (!m.tabId || t.id === m.tabId));
     if (!tabs.length) return { ok: false, error: "no-matching-tab" };
     // The user would end up on the wrong page: let the caller say which one.
-    if (tabs.length > 1) return { ok: false, error: `${tabs.length} tabs match, add --title: ` + tabs.map((t) => `"${t.title}"`).join(", ") };
+    if (tabs.length > 1) return { ok: false, error: `${tabs.length} tabs match, add --title or --tab: ` + tabs.map((t) => `${t.id} "${t.title}"`).join(", ") };
     await handTab(tabs[0].id, m.note);
     return { ok: true, page: hostOf(tabs[0]) };
   }
