@@ -12,7 +12,7 @@
 const HOST = "com.mtarikucar.ccpm";
 // Version of THIS worker's code. Must equal manifest.json "version" (checked by the tests):
 // the popup compares it with the manifest on disk to spot a stale worker.
-const WORKER_VERSION = "1.3.0";
+const WORKER_VERSION = "1.3.1";
 const MENU_TAG = "kisayol"; // entries with this tag appear under "Kasadan doldur"
 const SHORTCUT_ENTRY = "temel"; // entry filled by the keyboard shortcut (Alt+Shift+P)
 

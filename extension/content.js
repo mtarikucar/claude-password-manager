@@ -184,8 +184,20 @@
   /**
    * The page's one-time-code field: { boxes } for a code split over one-character inputs,
    * { input } for a single field, or null. Boxes without maxlength are recognised as a row
-   * of 4-8 equally narrow inputs.
+   * of 4-8 equally narrow inputs. Many sites leave out autocomplete="one-time-code" and only
+   * say "6-digit code" in the placeholder or label (TikTok), so the wording counts too.
    */
+  const CODE_WORD = /code|kod|otp/iu;
+  const CODE_KIND = /digit|haneli|verif|do\u011frula|dogrula|onay kod|one.?time|tek kullan|otp|2fa|mfa|sms/iu;
+  const NOT_A_CODE = /zip|post(al|a kod|code)|promo|coupon|kupon|indirim|discount|refer|davet|invite|country|\u00fclke|cvv|cvc|card|kart/iu;
+
+  function looksLikeCode(i) {
+    const labels = [...(i.labels || [])].map((l) => l.textContent);
+    const by = (i.getAttribute("aria-labelledby") || "").split(/\s+/).map((id) => id && document.getElementById(id)?.textContent);
+    const hint = [i.placeholder, i.getAttribute("aria-label"), i.name, i.id, ...labels, ...by].filter(Boolean).join(" ").slice(0, 500);
+    return CODE_WORD.test(hint) && CODE_KIND.test(hint) && !NOT_A_CODE.test(hint);
+  }
+
   function codeField() {
     const inputs = [...document.querySelectorAll("input")].filter((i) => isTextInput(i) && i.type !== "password");
     const narrow = (i) => i.maxLength === 1 || (i.maxLength < 0 && i.offsetWidth > 0 && i.offsetWidth <= 80);
@@ -198,7 +210,7 @@
         break;
       }
     }
-    const input = inputs.find((i) => (i.autocomplete || "").includes("one-time-code"));
+    const input = inputs.find((i) => (i.autocomplete || "").includes("one-time-code")) || inputs.find(looksLikeCode);
     return input ? { input } : null;
   }
   window.__ccpmHasCodeField = () => codeField() !== null;

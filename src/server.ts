@@ -84,7 +84,7 @@ async function openVault(): Promise<{ vault: Vault } | { error: string }> {
 
 const server = new McpServer({
   name: "claude-password-manager",
-  version: "1.3.0",
+  version: "1.3.1",
 });
 
 server.registerTool(
