@@ -36,6 +36,46 @@ export interface FillRequest {
   reason: string;
 }
 
+/** Requests from the phone page (see phone.ts), which carry a code the user typed. */
+export type CodeRequest =
+  | { op: "code_waiting" }
+  | { op: "fill_code"; tabId: number; page: string; code: string };
+
+/**
+ * Tabs handed to the user, who sees and operates them on the phone page. "hand" only marks
+ * a tab; everything else works on marked tabs only and is sent by the phone page.
+ */
+export const TAB_ACTIONS = ["list", "view", "tap", "select", "scroll", "type", "key", "done"] as const;
+export interface TabRequest {
+  op: "tab";
+  action: "hand" | (typeof TAB_ACTIONS)[number];
+  page?: string;
+  note?: string;
+  /** Part of the tab's title, when several tabs are on `page`. */
+  title?: string;
+  tabId?: number;
+  /** Position as a fraction (0-1) of the picture. */
+  x?: number;
+  y?: number;
+  dy?: number;
+  index?: number;
+  text?: string;
+  key?: string;
+}
+
+export type BridgeRequest = FillRequest | CodeRequest | TabRequest;
+
+export interface HandedTab extends WaitingTab {
+  title: string;
+  note: string;
+}
+
+export interface WaitingTab {
+  tabId: number;
+  /** Hostname of the tab that shows a code field. */
+  page: string;
+}
+
 export interface FillResult {
   ok: boolean;
   /** Hostname of the page that was filled. */
@@ -43,6 +83,32 @@ export interface FillResult {
   /** Name of the entry that was used. */
   entry?: string;
   error?: string;
+  waiting?: WaitingTab[];
+  tabs?: HandedTab[];
+  /** Picture of a handed tab (JPEG, base64). */
+  image?: string;
+  /** Options of the drop-down that was tapped. */
+  select?: { options: string[]; selected: number };
+}
+
+function validRequest(req: BridgeRequest | null): req is BridgeRequest {
+  if (!req || typeof req !== "object") return false;
+  switch (req.op) {
+    case "fill":
+      return typeof req.name_or_id === "string";
+    case "fill_on_page":
+    case "fill_otp_on_page":
+      return typeof req.name_or_id === "string" && typeof req.page === "string" && !!req.page;
+    case "code_waiting":
+      return true;
+    case "fill_code":
+      return Number.isInteger(req.tabId) && typeof req.page === "string" && !!req.page && typeof req.code === "string" && !!req.code;
+    case "tab":
+      if (req.action === "hand") return typeof req.page === "string" && !!req.page;
+      return TAB_ACTIONS.includes(req.action) && (req.action === "list" || Number.isInteger(req.tabId));
+    default:
+      return false;
+  }
 }
 
 export function bridgeSocketPath(): string {
@@ -68,7 +134,7 @@ function socketAlive(path: string): Promise<boolean> {
  * serves it (Chrome can start a second host briefly, e.g. while a service worker restarts).
  */
 export async function startBridgeServer(
-  handler: (req: FillRequest) => Promise<FillResult>,
+  handler: (req: BridgeRequest) => Promise<FillResult>,
   path = bridgeSocketPath(),
 ): Promise<net.Server | null> {
   if (process.platform !== "win32" && existsSync(path)) {
@@ -84,7 +150,7 @@ export async function startBridgeServer(
       while ((nl = buf.indexOf("\n")) >= 0) {
         const line = buf.slice(0, nl);
         buf = buf.slice(nl + 1);
-        let req: FillRequest;
+        let req: BridgeRequest;
         try {
           req = JSON.parse(line);
         } catch {
@@ -94,8 +160,7 @@ export async function startBridgeServer(
         const reply = (res: FillResult) => {
           if (!conn.destroyed) conn.write(JSON.stringify(res) + "\n");
         };
-        const opOk = req?.op === "fill" || ((req?.op === "fill_on_page" || req?.op === "fill_otp_on_page") && typeof req.page === "string" && !!req.page);
-        if (!opOk || typeof req.name_or_id !== "string") {
+        if (!validRequest(req)) {
           reply({ ok: false, error: "bad-request" });
           continue;
         }
@@ -139,6 +204,14 @@ export async function startBridgeServer(
  */
 export function requestBrowserFill(
   req: FillRequest,
+  timeoutMs = 10000,
+  path = bridgeSocketPath(),
+): Promise<FillResult | null> {
+  return requestBridge(req, timeoutMs, path);
+}
+
+export function requestBridge(
+  req: BridgeRequest,
   timeoutMs = 10000,
   path = bridgeSocketPath(),
 ): Promise<FillResult | null> {

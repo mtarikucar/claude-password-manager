@@ -182,28 +182,56 @@
     el instanceof HTMLInputElement && visible(el) && !el.readOnly && TEXT_TYPES.includes(el.type || "");
 
   /**
-   * Put a one-time code into the focused field, or the page's one-time-code field. A code
-   * split over one-character boxes gets one digit per box. Never falls back to a password field.
+   * The page's one-time-code field: { boxes } for a code split over one-character inputs,
+   * { input } for a single field, or null. Boxes without maxlength are recognised as a row
+   * of 4-8 equally narrow inputs. Many sites leave out autocomplete="one-time-code" and only
+   * say "6-digit code" in the placeholder or label (TikTok), so the wording counts too.
+   */
+  const CODE_WORD = /code|kod|otp/iu;
+  const CODE_KIND = /digit|haneli|verif|do\u011frula|dogrula|onay kod|one.?time|tek kullan|otp|2fa|mfa|sms/iu;
+  const NOT_A_CODE = /zip|post(al|a kod|code)|promo|coupon|kupon|indirim|discount|refer|davet|invite|country|\u00fclke|cvv|cvc|card|kart/iu;
+
+  function looksLikeCode(i) {
+    const labels = [...(i.labels || [])].map((l) => l.textContent);
+    const by = (i.getAttribute("aria-labelledby") || "").split(/\s+/).map((id) => id && document.getElementById(id)?.textContent);
+    const hint = [i.placeholder, i.getAttribute("aria-label"), i.name, i.id, ...labels, ...by].filter(Boolean).join(" ").slice(0, 500);
+    return CODE_WORD.test(hint) && CODE_KIND.test(hint) && !NOT_A_CODE.test(hint);
+  }
+
+  function codeField() {
+    const inputs = [...document.querySelectorAll("input")].filter((i) => isTextInput(i) && i.type !== "password");
+    const narrow = (i) => i.maxLength === 1 || (i.maxLength < 0 && i.offsetWidth > 0 && i.offsetWidth <= 80);
+    for (const start of inputs.filter(narrow)) {
+      for (let p = start.parentElement, up = 0; p && up < 6; p = p.parentElement, up++) {
+        const all = inputs.filter((i) => p.contains(i));
+        if (all.length < 4) continue;
+        const sameSize = all.every((i) => Math.abs(i.offsetWidth - start.offsetWidth) <= 2);
+        if (all.length <= 8 && all.every(narrow) && sameSize) return { boxes: all };
+        break;
+      }
+    }
+    const input = inputs.find((i) => (i.autocomplete || "").includes("one-time-code")) || inputs.find(looksLikeCode);
+    return input ? { input } : null;
+  }
+  window.__ccpmHasCodeField = () => codeField() !== null;
+
+  /**
+   * Put a one-time code into the page's code field, one character per box if it is split,
+   * else into the focused field. Never falls back to the login form's password field.
    */
   function fillOtp(code) {
-    const active = focusedElement();
-    const first = isTextInput(active)
-      ? active
-      : [...document.querySelectorAll('input[autocomplete~="one-time-code"]')].find(isTextInput);
-    if (!first) return false;
-    if (first.maxLength !== 1) {
-      setValue(first, code);
+    const target = codeField();
+    if (target && target.boxes) {
+      if (target.boxes.length !== code.length) return false;
+      target.boxes.forEach((box, i) => {
+        box.focus();
+        setValue(box, code[i]);
+      });
       return true;
     }
-    let boxes = [];
-    for (let p = first.parentElement; p && boxes.length < code.length; p = p.parentElement) {
-      boxes = [...p.querySelectorAll("input")].filter((i) => isTextInput(i) && i.maxLength === 1);
-    }
-    if (boxes.length !== code.length) return false;
-    boxes.forEach((box, i) => {
-      box.focus();
-      setValue(box, code[i]);
-    });
+    const el = target ? target.input : focusedElement();
+    if (!isTextInput(el)) return false;
+    setValue(el, code);
     return true;
   }
 

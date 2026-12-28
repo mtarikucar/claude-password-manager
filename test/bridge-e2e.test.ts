@@ -67,7 +67,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
     // Normal extension traffic still works alongside the bridge.
     host.stdin.write(encodeMessage({ type: "status", _rid: 1 }));
-    await sleep(300);
+    for (let i = 0; i < 50 && !fromHost.some((m) => m._rid === 1); i++) await sleep(100);
     const status = fromHost.find((m) => m._rid === 1);
     check("host still answers the extension's own requests", !!status && status.ok && status.count === 1);
 

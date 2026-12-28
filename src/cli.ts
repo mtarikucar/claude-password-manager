@@ -25,6 +25,9 @@ import { storeOsSecret } from "./oskey.js";
 import { resolveMaster } from "./master.js";
 import { browserInstall } from "./browser-install.js";
 import { parseTotp } from "./totp.js";
+import { startPhoneServer } from "./phone.js";
+import { requestBridge } from "./bridge.js";
+import { AuditLog } from "./audit.js";
 
 const VAULT_PATH = defaultVaultPath();
 
@@ -262,6 +265,29 @@ async function main() {
       console.log("Master password changed.");
       return;
     }
+    case "phone": {
+      const list = (v: string | boolean | undefined) =>
+        typeof v === "string" ? v.split(",").map((s) => s.trim()).filter(Boolean) : [];
+      const bind = typeof flags.bind === "string" ? flags.bind : "";
+      const port = typeof flags.port === "string" ? Number(flags.port) : 8791;
+      const audit = new AuditLog(auditLogPath(VAULT_PATH));
+      await startPhoneServer({
+        bind,
+        port,
+        allow: list(flags.allow),
+        onFill: (page, r) => audit.record("fill", "code typed by the user", `phone -> browser (${page})${r.ok ? "" : ` FAILED: ${r.error}`}`),
+      });
+      console.log(`Phone page: http://${bind}:${port}/`);
+      return;
+    }
+    case "hand": {
+      const [page, ...note] = positional;
+      if (!page) throw new Error('Usage: pm-cli hand <site> "<what to do there>" [--title "<part of the tab title>"]');
+      const r = await requestBridge({ op: "tab", action: "hand", page, note: note.join(" "), title: typeof flags.title === "string" ? flags.title : undefined });
+      if (!r?.ok) throw new Error(r ? `Not handed over: ${r.error}` : "The browser extension is not connected.");
+      console.log(`Handed to the phone page: ${r.page}`);
+      return;
+    }
     case "browser-install": {
       const r = browserInstall();
       console.log(`Native host registered for: ${r.registered.length ? r.registered.join(", ") : "(no supported browser found)"}`);
@@ -323,6 +349,9 @@ function usage(msg?: string) {
       "  passwd                     change the master password",
       "  gen [length]               print a strong password (not stored)",
       "  path                       print vault + audit-log paths",
+      "  phone --bind IP --allow IP[,IP] [--port N]",
+      '  hand <site> "<note>" [--title T]  show that browser tab on the phone page, to see and operate it there',
+      "                             page for typing SMS/e-mail codes on your phone (private network only)",
       "  browser-install            install the Chrome/Edge extension bridge (auto-save + autofill)",
     ].join("\n"),
   );

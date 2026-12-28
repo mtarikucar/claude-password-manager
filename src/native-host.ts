@@ -16,6 +16,9 @@
  * request from the MCP server is answered by reading the entry here and sending
  *   host -> extension  { type:"bridge_fill", bid, field, value }
  *   host -> extension  { type:"bridge_fill_page", bid, field, value, page }  (only a tab on `page`)
+ *   host -> extension  { type:"bridge_code_waiting", bid }
+ *   host -> extension  { type:"bridge_fill_code", bid, tabId, page, value }  (code typed by the user)
+ *   host -> extension  { type:"bridge_tab", bid, action, ... }  (a tab handed to the user, see phone.ts)
  *   extension -> host  { type:"bridge_result", bid, ok, page?, error? }
  * so the value goes vault -> browser and never through the MCP client.
  */
@@ -26,7 +29,7 @@ import { resolveMaster } from "./master.js";
 import { encodeMessage, MessageReader } from "./native-messaging.js";
 import { hostFromUrl } from "./domain.js";
 import { totpCode, totpRemainingMs } from "./totp.js";
-import { startBridgeServer, type FillRequest, type FillResult } from "./bridge.js";
+import { startBridgeServer, type BridgeRequest, type FillRequest, type FillResult } from "./bridge.js";
 
 const VAULT_PATH = defaultVaultPath();
 
@@ -117,6 +120,35 @@ const OTP_MIN_LEFT_MS = 4000;
 const bridgePending = new Map<number, (r: FillResult) => void>();
 let bridgeSeq = 0;
 
+/** Send one bridge message to the extension and wait for its bridge_result. */
+function askExtension(msg: Record<string, unknown>): Promise<FillResult> {
+  const bid = ++bridgeSeq;
+  return new Promise<FillResult>((resolve) => {
+    const timer = setTimeout(() => {
+      bridgePending.delete(bid);
+      resolve({ ok: false, error: "the browser did not answer" });
+    }, BRIDGE_TIMEOUT_MS);
+    bridgePending.set(bid, (r) => {
+      clearTimeout(timer);
+      resolve(r);
+    });
+    send({ ...msg, bid });
+  });
+}
+
+/** Codes come from the user's phone page, not from the vault, so these need no vault. */
+function onBridgeRequest(req: BridgeRequest): Promise<FillResult> {
+  if (req.op === "code_waiting") return askExtension({ type: "bridge_code_waiting" });
+  if (req.op === "fill_code") {
+    return askExtension({ type: "bridge_fill_code", tabId: req.tabId, page: req.page, value: req.code });
+  }
+  if (req.op === "tab") {
+    const { op: _op, ...rest } = req;
+    return askExtension({ ...rest, type: "bridge_tab" });
+  }
+  return bridgeFill(req);
+}
+
 async function bridgeFill(req: FillRequest): Promise<FillResult> {
   const vault = await openVault();
   if (!vault) return { ok: false, error: "vault-locked" };
@@ -138,21 +170,14 @@ async function bridgeFill(req: FillRequest): Promise<FillResult> {
     value = field === "username" ? entry.username : entry.password;
   }
   if (!value) return { ok: false, entry: entry.name, error: otp ? "no-totp" : `"${entry.name}" has no ${field}` };
-  const bid = ++bridgeSeq;
-  return new Promise<FillResult>((resolve) => {
-    const timer = setTimeout(() => {
-      bridgePending.delete(bid);
-      resolve({ ok: false, entry: entry.name, error: "the browser did not answer" });
-    }, BRIDGE_TIMEOUT_MS);
-    bridgePending.set(bid, (r) => {
-      clearTimeout(timer);
-      resolve({ ...r, entry: entry.name });
-    });
-    // A separate type for page-bound fills: a stale worker that does not know it stays
-    // silent (timeout) instead of filling the wrong tab.
-    if (req.op !== "fill") send({ type: "bridge_fill_page", bid, field, value, page: req.page });
-    else send({ type: "bridge_fill", bid, field, value });
-  });
+  // A separate type for page-bound fills: a stale worker that does not know it stays
+  // silent (timeout) instead of filling the wrong tab.
+  const res = await askExtension(
+    req.op !== "fill"
+      ? { type: "bridge_fill_page", field, value, page: req.page }
+      : { type: "bridge_fill", field, value },
+  );
+  return { ...res, entry: entry.name };
 }
 
 async function main(): Promise<void> {
@@ -168,6 +193,10 @@ async function main(): Promise<void> {
             ok: msg.ok === true,
             page: typeof msg.page === "string" ? msg.page : undefined,
             error: typeof msg.error === "string" ? msg.error : undefined,
+            waiting: Array.isArray(msg.waiting) ? (msg.waiting as FillResult["waiting"]) : undefined,
+            tabs: Array.isArray(msg.tabs) ? (msg.tabs as FillResult["tabs"]) : undefined,
+            image: typeof msg.image === "string" ? msg.image : undefined,
+            select: (msg.select as FillResult["select"]) ?? undefined,
           });
         }
         continue;
@@ -184,7 +213,7 @@ async function main(): Promise<void> {
   // Keep the event loop alive.
   process.stdin.resume();
   // Let the MCP server reach this browser. Failing to open the socket must not break autofill.
-  startBridgeServer(bridgeFill).catch(() => undefined);
+  startBridgeServer(onBridgeRequest).catch(() => undefined);
 }
 
 // Only run the stdin loop when Chrome launches this file directly — importing it
