@@ -12,7 +12,7 @@
 const HOST = "com.mtarikucar.ccpm";
 // Version of THIS worker's code. Must equal manifest.json "version" (checked by the tests):
 // the popup compares it with the manifest on disk to spot a stale worker.
-const WORKER_VERSION = "1.3.1";
+const WORKER_VERSION = "1.4.2";
 const MENU_TAG = "kisayol"; // entries with this tag appear under "Kasadan doldur"
 const SHORTCUT_ENTRY = "temel"; // entry filled by the keyboard shortcut (Alt+Shift+P)
 
@@ -39,6 +39,10 @@ function getPort() {
     }
     if (resp && resp.type === "bridge_fill_code") {
       onFillCode(resp);
+      return;
+    }
+    if (resp && resp.type === "bridge_tab") {
+      onTab(resp);
       return;
     }
     const rid = resp && resp._rid;
@@ -126,15 +130,19 @@ async function activeWebTab() {
  * subdomain. Tabs visible in their window win, then the most recently used one.
  */
 async function tabOnPage(page) {
+  return (await tabsOnPage(page))[0] || null;
+}
+
+async function tabsOnPage(page) {
   const want = String(page || "").toLowerCase().replace(/^www\./, "");
-  if (!want) return null;
+  if (!want) return [];
   const tabs = (await chrome.tabs.query({})).filter((t) => {
     if (!t.id || !/^https?:/.test(t.url || "")) return false;
     const host = hostOf(t).replace(/^www\./, "");
     return host === want || host.endsWith("." + want);
   });
   tabs.sort((a, b) => Number(b.active) - Number(a.active) || (b.lastAccessed || 0) - (a.lastAccessed || 0));
-  return tabs[0] || null;
+  return tabs;
 }
 
 function hostOf(tab) {
@@ -252,6 +260,185 @@ async function onFillCode(m) {
   const r = await fillInTab(tab, frameId, "otp", m.value);
   bridgeReply(m, { ok: !!r.ok, error: r.error, page: m.page });
 }
+
+// ---- Tabs handed to the user, shown and operated on the phone page ----------
+//
+// Only a tab that was handed over (`pm-cli hand <site>`) can be seen or operated, for
+// HANDED_MS at most. The debugger is attached only while the phone page shows the tab.
+
+const HANDED_MS = 12 * 3600 * 1000;
+const VIEW_IDLE_MS = 20000;
+// While shown, the tab is laid out at this size: a desktop-wide page is unreadable and
+// impossible to tap on a phone. Detaching the debugger restores the real size.
+const VIEW = { width: 480, height: 760 };
+const KEYS = {
+  Enter: { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" },
+  Tab: { key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 },
+  Backspace: { key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 },
+  Escape: { key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 },
+};
+const viewing = new Map(); // tabId -> idle timer; present while the debugger is attached
+
+async function handedTabs() {
+  const { handed = {} } = await chrome.storage.session.get("handed");
+  const now = Date.now();
+  return Object.fromEntries(Object.entries(handed).filter(([, h]) => h.until > now));
+}
+
+async function handTab(tabId, note) {
+  const handed = await handedTabs();
+  handed[tabId] = { note: String(note || "").slice(0, 200), until: Date.now() + HANDED_MS };
+  await chrome.storage.session.set({ handed });
+}
+
+async function unhandTab(tabId) {
+  const handed = await handedTabs();
+  delete handed[tabId];
+  await chrome.storage.session.set({ handed });
+  await stopViewing(tabId);
+}
+
+async function stopViewing(tabId) {
+  if (!viewing.has(tabId)) return;
+  clearTimeout(viewing.get(tabId));
+  viewing.delete(tabId);
+  await chrome.debugger.detach({ tabId }).catch(() => undefined);
+}
+
+chrome.debugger.onDetach.addListener(({ tabId }) => {
+  clearTimeout(viewing.get(tabId));
+  viewing.delete(tabId);
+});
+
+const cdp = (tabId, method, params) => chrome.debugger.sendCommand({ tabId }, method, params);
+
+async function startViewing(tabId) {
+  if (viewing.has(tabId)) {
+    clearTimeout(viewing.get(tabId));
+  } else {
+    await chrome.debugger.attach({ tabId }, "1.3");
+    viewing.set(tabId, null);
+    // The window is usually not the focused one on the computer.
+    await cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true });
+    await cdp(tabId, "Emulation.setDeviceMetricsOverride", { ...VIEW, deviceScaleFactor: 2, mobile: false });
+  }
+  viewing.set(tabId, setTimeout(() => stopViewing(tabId), VIEW_IDLE_MS));
+  const tab = await chrome.tabs.get(tabId);
+  if (!tab.active) await chrome.tabs.update(tabId, { active: true }); // a background tab has no picture
+}
+
+/** Phone coordinates are fractions of the picture; the page wants CSS pixels. */
+function point(m) {
+  const part = (n) => Math.min(1, Math.max(0, Number(n) || 0));
+  return { x: part(m.x) * VIEW.width, y: part(m.y) * VIEW.height };
+}
+
+async function press(tabId, k, extra) {
+  await cdp(tabId, "Input.dispatchKeyEvent", { type: k.text ? "keyDown" : "rawKeyDown", ...k, ...extra });
+  await cdp(tabId, "Input.dispatchKeyEvent", { type: "keyUp", key: k.key, code: k.code, windowsVirtualKeyCode: k.windowsVirtualKeyCode });
+}
+
+/** A native drop-down is drawn outside the page picture, so the phone gets its options. */
+async function selectAt(tabId, p, index) {
+  const [r] = await chrome.scripting.executeScript({
+    target: { tabId },
+    args: [p.x, p.y, index],
+    func: (x, y, i) => {
+      const at = document.elementFromPoint(x, y);
+      const el = at && (at.closest("select") || (at.closest("label") && at.closest("label").control));
+      if (!(el instanceof HTMLSelectElement) || el.disabled) return null;
+      if (i === null) return { options: [...el.options].slice(0, 400).map((o) => o.label), selected: el.selectedIndex };
+      el.focus();
+      el.selectedIndex = i;
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      return { done: true };
+    },
+  });
+  return r ? r.result : null;
+}
+
+async function tabAction(m) {
+  if (m.action === "hand") {
+    const want = String(m.title || "").toLocaleLowerCase("tr");
+    const tabs = (await tabsOnPage(m.page)).filter((t) => (t.title || "").toLocaleLowerCase("tr").includes(want));
+    if (!tabs.length) return { ok: false, error: "no-matching-tab" };
+    // The user would end up on the wrong page: let the caller say which one.
+    if (tabs.length > 1) return { ok: false, error: `${tabs.length} tabs match, add --title: ` + tabs.map((t) => `"${t.title}"`).join(", ") };
+    await handTab(tabs[0].id, m.note);
+    return { ok: true, page: hostOf(tabs[0]) };
+  }
+  const handed = await handedTabs();
+  if (m.action === "list") {
+    const tabs = [];
+    for (const [id, h] of Object.entries(handed)) {
+      const t = await chrome.tabs.get(Number(id)).catch(() => null);
+      if (t) tabs.push({ tabId: t.id, page: hostOf(t), title: (t.title || "").slice(0, 120), note: h.note });
+    }
+    return { ok: true, tabs };
+  }
+  const tabId = m.tabId;
+  const tab = handed[tabId] && (await chrome.tabs.get(tabId).catch(() => null));
+  if (!tab) return { ok: false, error: "no-matching-tab" };
+  if (m.action === "done") {
+    await unhandTab(tabId);
+    return { ok: true };
+  }
+  await startViewing(tabId);
+  switch (m.action) {
+    case "view": {
+      const shot = await cdp(tabId, "Page.captureScreenshot", { format: "jpeg", quality: 60 });
+      return { ok: true, page: hostOf(tab), image: shot.data };
+    }
+    case "tap": {
+      const p = point(m);
+      const select = await selectAt(tabId, p, null).catch(() => null);
+      if (select) return { ok: true, select };
+      const at = { ...p, button: "left", clickCount: 1 };
+      await cdp(tabId, "Input.dispatchMouseEvent", { ...p, type: "mouseMoved" });
+      await cdp(tabId, "Input.dispatchMouseEvent", { ...at, type: "mousePressed" });
+      await cdp(tabId, "Input.dispatchMouseEvent", { ...at, type: "mouseReleased" });
+      return { ok: true };
+    }
+    case "select": {
+      const r = await selectAt(tabId, point(m), Number(m.index));
+      return r ? { ok: true } : { ok: false, error: "no-field" };
+    }
+    case "scroll":
+      await cdp(tabId, "Input.dispatchMouseEvent", { ...point({ x: 0.5, y: 0.5 }), type: "mouseWheel", deltaX: 0, deltaY: m.dy > 0 ? 400 : -400 });
+      return { ok: true };
+    case "type":
+      // Key by key, so date and masked fields take it like typing.
+      for (const c of String(m.text)) {
+        const digit = /\d/.test(c);
+        await press(tabId, { key: c, text: c, code: digit ? "Digit" + c : "", windowsVirtualKeyCode: digit ? 48 + Number(c) : 0 });
+      }
+      return { ok: true };
+    case "key":
+      if (m.key === "Clear") {
+        await press(tabId, { key: "a", code: "KeyA", windowsVirtualKeyCode: 65 }, { modifiers: 2, commands: ["selectAll"] });
+        await press(tabId, KEYS.Backspace);
+        return { ok: true };
+      }
+      if (!Object.hasOwn(KEYS, m.key)) return { ok: false, error: "bad-request" };
+      await press(tabId, KEYS[m.key]);
+      return { ok: true };
+    default:
+      return { ok: false, error: "bad-request" };
+  }
+}
+
+async function onTab(m) {
+  const slow = new Promise((res) => setTimeout(() => res({ ok: false, error: "tab-timeout" }), 7000));
+  const r = await Promise.race([tabAction(m), slow]).catch((e) => ({ ok: false, error: String((e && e.message) || e) }));
+  bridgeReply(m, r);
+}
+
+// A window or tab the handed tab opens (a sign-in popup) belongs to the same errand.
+chrome.tabs.onCreated.addListener(async (t) => {
+  const parent = t.openerTabId && (await handedTabs())[t.openerTabId];
+  if (parent) await handTab(t.id, parent.note);
+});
 
 // ---- Right-click menu: "Kasadan doldur" -> entries tagged MENU_TAG ---------
 

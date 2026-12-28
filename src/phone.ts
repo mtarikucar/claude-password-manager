@@ -5,14 +5,16 @@
  *   phone browser --(private network, e.g. Tailscale)--> this server --(bridge socket)-->
  *   native host --> extension --> code field
  *
- * The server only offers "which tabs wait for a code" and "fill this code". It cannot read
- * the vault. It listens on one private address, answers only the listed device addresses,
- * and never stores or logs a code. The MCP server deliberately has no tool for this path:
+ * It also shows the tabs that were handed to the user (`pm-cli hand <site>`): a live picture
+ * to tap and type into, for steps only the user can do. Other tabs are out of reach.
+ *
+ * The server cannot read the vault. It listens on one private address, answers only the listed device addresses,
+ * and never stores or logs a code, typed text or picture. The MCP server deliberately has no tool for this path:
  * codes sent to the user are entered by the user.
  */
 import http from "node:http";
 import { isIP } from "node:net";
-import { requestBridge, type BridgeRequest, type FillResult } from "./bridge.js";
+import { requestBridge, TAB_ACTIONS, type BridgeRequest, type FillResult } from "./bridge.js";
 
 export interface PhoneOptions {
   bind: string;
@@ -24,32 +26,80 @@ export interface PhoneOptions {
 }
 
 const PAGE = `<!doctype html><html lang="tr"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Kod gir</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Bilgisayarım</title>
 <style>
 :root{color-scheme:light dark}
-body{font:17px/1.45 system-ui,sans-serif;max-width:26rem;margin:0 auto;padding:2rem 1.25rem}
-h1{font-size:1.35rem;margin:0 0 1rem}
+*{box-sizing:border-box}
+body{font:17px/1.45 system-ui,sans-serif;max-width:60rem;margin:0 auto;padding:1.25rem 1rem}
+h1{font-size:1.25rem;margin:0 0 .6rem}
+section{margin-bottom:1.75rem}
 label{display:block;margin:.5rem 0}
-input[name=code]{font-size:1.9rem;letter-spacing:.25em;width:100%;box-sizing:border-box;padding:.6rem;text-align:center;border:1px solid #8888;border-radius:.6rem;background:transparent;color:inherit}
-button{font-size:1.05rem;width:100%;padding:.85rem;margin-top:.8rem;border:0;border-radius:.6rem;background:#2458e6;color:#fff}
-button.plain{background:transparent;color:inherit;border:1px solid #8888}
-#msg{min-height:1.5em;margin-top:1rem}
+input,select{font:inherit;width:100%;padding:.7rem;border:1px solid #8888;border-radius:.6rem;background:transparent;color:inherit}
+input[type=radio]{width:auto}
+input[name=code]{font-size:1.7rem;letter-spacing:.25em;text-align:center}
+button{font:inherit;padding:.75rem;border:1px solid #8888;border-radius:.6rem;background:transparent;color:inherit}
+button.main{background:#2458e6;border-color:#2458e6;color:#fff}
+.wide{width:100%;margin-top:.7rem}
+.card{display:block;width:100%;text-align:left;margin:.5rem 0}
+.card small{display:block;opacity:.75;overflow-wrap:anywhere}
+.row{display:flex;gap:.5rem;margin-top:.5rem}.row>*{flex:1;min-width:0}.row>input{flex:3}
+#screen{overflow:auto;max-height:58vh;border:1px solid #8888;border-radius:.6rem;margin-top:.6rem}
+#screen img{display:block;width:100%;-webkit-touch-callout:none;user-select:none}
+#screen.big img{width:200%}
+[hidden]{display:none!important}
+[role=status]{min-height:1.5em;margin:.6rem 0 0}
 </style>
-<h1>Doğrulama kodu</h1><form id="f"><div id="tabs"></div>
+<main id="home">
+<section><h1>Seni bekleyen sekmeler</h1><div id="handed"></div><p id="hmsg" role="status"></p></section>
+<section><h1>Doğrulama kodu</h1><form id="f"><div id="tabs"></div>
 <input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="10" aria-label="Kod" required>
-<button>Doldur</button></form><button class="plain" id="r">Yenile</button><p id="msg" role="status"></p>
+<button class="main wide">Doldur</button></form><p id="msg" role="status"></p></section>
+<button class="wide" id="r">Yenile</button></main>
+<main id="viewer" hidden>
+<div class="row"><button id="back">Geri</button><button id="zoom">Büyüt</button><button id="up" aria-label="Yukarı kaydır">▲</button><button id="down" aria-label="Aşağı kaydır">▼</button></div>
+<p id="note"></p>
+<div id="screen"><img id="shot" alt="Bilgisayardaki sekme"></div>
+<p id="vmsg" role="status"></p>
+<select id="opts" hidden aria-label="Seçenek"></select>
+<form id="t" class="row"><input name="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="300" placeholder="Önce resimde alana dokun" aria-label="Yazılacak metin"><button class="main">Yaz</button></form>
+<div class="row" id="keys"><button data-k="Backspace">Sil</button><button data-k="Clear">Temizle</button><button data-k="Tab">Sonraki</button><button data-k="Enter">Enter</button></div>
+<button class="wide" id="done">İşim bitti, listeden kaldır</button>
+</main>
 <script>
-const $=(s)=>document.querySelector(s),msg=(t)=>{$("#msg").textContent=t};
-const errors={"no-matching-tab":"O sekme artık açık değil. Yenile'ye bas.","no-field":"Sayfada kod alanı bulunamadı.","not-connected":"Bilgisayarda Chrome ya da eklenti açık değil."};
-async function load(){msg("Bekleyen sekmelere bakılıyor…");$("#tabs").replaceChildren();
+const $=(s)=>document.querySelector(s),say=(id,t)=>{$(id).textContent=t},msg=(t)=>say("#msg",t);
+const errors={"no-matching-tab":"O sekme artık açık değil. Yenile'ye bas.","no-field":"Sayfada kod alanı bulunamadı.","not-connected":"Bilgisayarda Chrome ya da eklenti açık değil.","tab-timeout":"Sekme yanıt vermedi. Bilgisayarda bir pencere açılmış ya da Chrome simge durumunda olabilir."};
+const explain=(d)=>errors[d.error]||"Hata: "+d.error;
+const post=async(url,b)=>{try{return await(await fetch(url,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(b)})).json()}catch{return{ok:false,error:"bilgisayara ulaşılamadı"}}};
+let cur=null,at=null,busy=false;
+async function load(){loadHanded();msg("Bekleyen sekmelere bakılıyor…");$("#tabs").replaceChildren();
  let d;try{d=await(await fetch("/waiting",{cache:"no-store"})).json()}catch{return msg("Bilgisayara ulaşılamadı.")}
- if(!d.ok)return msg(errors[d.error]||"Hata: "+d.error);
+ if(!d.ok)return msg(explain(d));
  d.waiting.forEach((t,i)=>{const l=document.createElement("label"),x=document.createElement("input");
   x.type="radio";x.name="tab";x.value=JSON.stringify({tabId:t.tabId,page:t.page});x.checked=i===0;l.append(x," "+t.page);$("#tabs").append(l)});
  msg(d.waiting.length?"":"Şu an kod bekleyen bir sekme yok.")}
+async function loadHanded(){const d=await post("/tab",{action:"list"});$("#handed").replaceChildren();
+ if(!d.ok)return say("#hmsg",explain(d));
+ for(const t of d.tabs){const b=document.createElement("button"),s=document.createElement("small");b.className="card";
+  s.textContent=t.page+" · "+t.title;b.append(t.note||t.page,s);b.onclick=()=>open_(t);$("#handed").append(b)}
+ say("#hmsg",d.tabs.length?"":"Şu an seni bekleyen bir sekme yok.")}
+function open_(t){cur=t.tabId;at=null;say("#note",t.note);say("#vmsg","Görüntü geliyor…");$("#shot").removeAttribute("src");$("#opts").hidden=true;$("#home").hidden=true;$("#viewer").hidden=false;scrollTo(0,0);shoot()}
+function close_(){cur=null;$("#t").reset();$("#shot").removeAttribute("src");$("#viewer").hidden=true;$("#home").hidden=false;load()}
+async function shoot(){if(cur===null||busy||document.hidden)return;busy=true;const id=cur,d=await post("/tab",{action:"view",tabId:id});busy=false;
+ if(id!==cur)return shoot();
+ if(d.ok){$("#shot").src="data:image/jpeg;base64,"+d.image;if($("#vmsg").textContent==="Görüntü geliyor…")say("#vmsg","")}else say("#vmsg",explain(d))}
+setInterval(shoot,1000);
+async function act(b){if(cur===null)return{ok:false};const d=await post("/tab",{...b,tabId:cur});say("#vmsg",d.ok?"":explain(d));shoot();return d}
+$("#shot").onclick=async(e)=>{const r=e.target.getBoundingClientRect();at={x:(e.clientX-r.left)/r.width,y:(e.clientY-r.top)/r.height};$("#opts").hidden=true;
+ const d=await act({action:"tap",...at});if(!d.select)return;const o=$("#opts");o.replaceChildren(...d.select.options.map((t,i)=>new Option(t,i,false,i===d.select.selected)));o.hidden=false;say("#vmsg","Aşağıdaki listeden seç.")};
+$("#opts").onchange=async(e)=>{await act({action:"select",index:+e.target.value,...at});e.target.hidden=true};
+$("#t").onsubmit=async(e)=>{e.preventDefault();const i=e.target.text,v=i.value;if(!v)return;i.value="";await act({action:"type",text:v})};
+$("#keys").onclick=(e)=>{if(e.target.dataset.k)act({action:"key",key:e.target.dataset.k})};
+$("#up").onclick=()=>act({action:"scroll",dy:-1});$("#down").onclick=()=>act({action:"scroll",dy:1});
+$("#zoom").onclick=(e)=>{e.target.textContent=$("#screen").classList.toggle("big")?"Küçült":"Büyüt"};
+$("#back").onclick=close_;$("#done").onclick=async()=>{await act({action:"done"});close_()};
 $("#f").onsubmit=async(e)=>{e.preventDefault();const t=$("input[name=tab]:checked");if(!t)return msg("Önce kod bekleyen bir sekme gerekiyor.");
- msg("Dolduruluyor…");let d;try{d=await(await fetch("/fill",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({...JSON.parse(t.value),code:$("input[name=code]").value})})).json()}catch{return msg("Bilgisayara ulaşılamadı.")}
- $("input[name=code]").value="";msg(d.ok?"Kod dolduruldu ✓":errors[d.error]||"Hata: "+d.error)};
+ msg("Dolduruluyor…");const d=await post("/fill",{...JSON.parse(t.value),code:$("input[name=code]").value});
+ $("input[name=code]").value="";msg(d.ok?"Kod dolduruldu ✓":explain(d))};
 $("#r").onclick=load;load();
 </script></html>`;
 
@@ -91,7 +141,7 @@ export function startPhoneServer(opts: PhoneOptions): Promise<http.Server> {
         const r = await ask({ op: "code_waiting" });
         return json(200, r ? { ok: r.ok, error: r.error, waiting: r.waiting ?? [] } : { ok: false, error: "not-connected" });
       }
-      if (req.method === "POST" && req.url === "/fill") {
+      if (req.method === "POST" && (req.url === "/fill" || req.url === "/tab")) {
         // Another website open on the phone must not be able to post here.
         if (req.headers.origin !== origin || !/^application\/json\b/.test(req.headers["content-type"] ?? "")) {
           return json(403, { ok: false, error: "forbidden" });
@@ -101,7 +151,13 @@ export function startPhoneServer(opts: PhoneOptions): Promise<http.Server> {
           raw += chunk;
           if (raw.length > 1000) return json(413, { ok: false, error: "too-large" });
         }
-        const b = JSON.parse(raw) as { tabId?: unknown; page?: unknown; code?: unknown };
+        const b = JSON.parse(raw) as { tabId?: unknown; page?: unknown; code?: unknown; action?: unknown };
+        if (req.url === "/tab") {
+          // Handing a tab over is done on the computer, never from here.
+          if (!(TAB_ACTIONS as readonly unknown[]).includes(b.action)) return json(400, { ok: false, error: "bad-request" });
+          const r = await ask({ ...b, op: "tab" } as BridgeRequest);
+          return json(200, r ?? { ok: false, error: "not-connected" });
+        }
         const code = String(b.code ?? "").replace(/[\s-]/g, "");
         if (!/^[A-Za-z0-9]{4,10}$/.test(code)) return json(400, { ok: false, error: "Kod 4-10 haneli olmalı." });
         if (!Number.isInteger(b.tabId) || typeof b.page !== "string" || !b.page) return json(400, { ok: false, error: "bad-request" });

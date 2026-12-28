@@ -251,6 +251,24 @@ code and the extension fills it in. The page binds to one private address, answe
 devices in `--allow`, cannot read the vault, and never logs a code. Use it only over an
 encrypted private network such as Tailscale: it is plain HTTP.
 
+### Steps only you can do, from your phone
+
+Some pages need you in person: a consent box, an ID number, a challenge. Hand that tab over:
+
+```bash
+pm-cli hand accounts.google.com "Enter the authenticator code"
+```
+
+The phone page then lists it. Open it to see the tab live, tap into the picture, and type.
+Only handed tabs (and pop-ups they open) can be seen or operated, for 12 hours or until you
+remove them. While shown, the tab is laid out at phone
+width; it returns to its real size about 20 seconds after you leave it. Pictures and typed text are never stored or logged. While a tab is shown, Chrome
+displays its "started debugging this browser" bar, because the extension uses the `debugger`
+permission for the picture and the input. Windows drawn by Chrome or the operating system
+(passkey prompts, file pickers) are not part of the tab and do not appear.
+
+Any program running as your user can reach the bridge socket, as with the fill requests above.
+
 ## Environment variables
 
 | Variable | Purpose |

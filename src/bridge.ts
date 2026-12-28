@@ -41,7 +41,34 @@ export type CodeRequest =
   | { op: "code_waiting" }
   | { op: "fill_code"; tabId: number; page: string; code: string };
 
-export type BridgeRequest = FillRequest | CodeRequest;
+/**
+ * Tabs handed to the user, who sees and operates them on the phone page. "hand" only marks
+ * a tab; everything else works on marked tabs only and is sent by the phone page.
+ */
+export const TAB_ACTIONS = ["list", "view", "tap", "select", "scroll", "type", "key", "done"] as const;
+export interface TabRequest {
+  op: "tab";
+  action: "hand" | (typeof TAB_ACTIONS)[number];
+  page?: string;
+  note?: string;
+  /** Part of the tab's title, when several tabs are on `page`. */
+  title?: string;
+  tabId?: number;
+  /** Position as a fraction (0-1) of the picture. */
+  x?: number;
+  y?: number;
+  dy?: number;
+  index?: number;
+  text?: string;
+  key?: string;
+}
+
+export type BridgeRequest = FillRequest | CodeRequest | TabRequest;
+
+export interface HandedTab extends WaitingTab {
+  title: string;
+  note: string;
+}
 
 export interface WaitingTab {
   tabId: number;
@@ -57,6 +84,11 @@ export interface FillResult {
   entry?: string;
   error?: string;
   waiting?: WaitingTab[];
+  tabs?: HandedTab[];
+  /** Picture of a handed tab (JPEG, base64). */
+  image?: string;
+  /** Options of the drop-down that was tapped. */
+  select?: { options: string[]; selected: number };
 }
 
 function validRequest(req: BridgeRequest | null): req is BridgeRequest {
@@ -71,6 +103,9 @@ function validRequest(req: BridgeRequest | null): req is BridgeRequest {
       return true;
     case "fill_code":
       return Number.isInteger(req.tabId) && typeof req.page === "string" && !!req.page && typeof req.code === "string" && !!req.code;
+    case "tab":
+      if (req.action === "hand") return typeof req.page === "string" && !!req.page;
+      return TAB_ACTIONS.includes(req.action) && (req.action === "list" || Number.isInteger(req.tabId));
     default:
       return false;
   }

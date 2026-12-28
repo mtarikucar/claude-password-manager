@@ -64,6 +64,18 @@ const refused = (o: { bind: string; allow: string[] }) => {
   check("the code reaches the chosen tab without spaces", ok.status === 200 && sent?.op === "fill_code" && sent.code === "123456" && sent.tabId === 7);
   check("neither the reply nor the log contains the code", !ok.text.includes("123456") && log.length === 1 && !log[0].includes("123456"));
   check("a non-code is refused", (await call(port, "POST", "/fill", { ...js, origin }, JSON.stringify({ tabId: 7, page: "x", code: "<b>" }))).status === 400);
+
+  const tab = (b: unknown, h: Record<string, string> = { ...js, origin }) => call(port, "POST", "/tab", h, JSON.stringify(b));
+  const typed = await tab({ action: "type", tabId: 7, text: "gizli-metin" });
+  check("typed text reaches the handed tab", typed.status === 200 && seen.some((r) => r.op === "tab" && r.action === "type" && r.text === "gizli-metin"));
+  check("typed text is not echoed or logged", !typed.text.includes("gizli-metin") && !log.join().includes("gizli-metin"));
+  const before = seen.length;
+  check("the phone cannot hand a tab to itself", (await tab({ action: "hand", page: "bank.example.com" })).status === 400);
+  check("a tab request cannot be turned into a vault fill", (await tab({ action: "fill", op: "fill", name_or_id: "x" })).status === 400);
+  check("a tab request from another site is refused", (await tab({ action: "view", tabId: 7 }, { ...js, origin: "http://evil.test" })).status === 403);
+  check("refused tab requests never reach the browser", seen.length === before);
+  await tab({ action: "list", op: "fill", name_or_id: "x" });
+  check("the operation is fixed by the server", seen[seen.length - 1].op === "tab");
   s.close();
 
   const s2 = await startPhoneServer({ bind: "127.0.0.1", port: 0, allow: ["100.64.0.9"], ask });

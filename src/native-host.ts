@@ -18,6 +18,7 @@
  *   host -> extension  { type:"bridge_fill_page", bid, field, value, page }  (only a tab on `page`)
  *   host -> extension  { type:"bridge_code_waiting", bid }
  *   host -> extension  { type:"bridge_fill_code", bid, tabId, page, value }  (code typed by the user)
+ *   host -> extension  { type:"bridge_tab", bid, action, ... }  (a tab handed to the user, see phone.ts)
  *   extension -> host  { type:"bridge_result", bid, ok, page?, error? }
  * so the value goes vault -> browser and never through the MCP client.
  */
@@ -141,6 +142,10 @@ function onBridgeRequest(req: BridgeRequest): Promise<FillResult> {
   if (req.op === "fill_code") {
     return askExtension({ type: "bridge_fill_code", tabId: req.tabId, page: req.page, value: req.code });
   }
+  if (req.op === "tab") {
+    const { op: _op, ...rest } = req;
+    return askExtension({ ...rest, type: "bridge_tab" });
+  }
   return bridgeFill(req);
 }
 
@@ -189,6 +194,9 @@ async function main(): Promise<void> {
             page: typeof msg.page === "string" ? msg.page : undefined,
             error: typeof msg.error === "string" ? msg.error : undefined,
             waiting: Array.isArray(msg.waiting) ? (msg.waiting as FillResult["waiting"]) : undefined,
+            tabs: Array.isArray(msg.tabs) ? (msg.tabs as FillResult["tabs"]) : undefined,
+            image: typeof msg.image === "string" ? msg.image : undefined,
+            select: (msg.select as FillResult["select"]) ?? undefined,
           });
         }
         continue;
